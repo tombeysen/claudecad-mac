@@ -3,7 +3,7 @@ function is either defined in the file or a known core AutoLISP function
 available on AutoCAD for Mac (no vla-/vlax-/vlr-)."""
 import re, sys, pathlib
 
-CORE = set("""eq null minusp 
+CORE = set("""eq null minusp command-s 
 abs and append apply ascii assoc atof atoi boundp caddr cadddr cadr car cdr close command cond cons defun distance
 entdel entget entlast entmake entmod entnext entsel entupd equal fix float foreach getenv getvar handent if itoa lambda
 length list listp logand logior max member min not nth open or princ progn quote read read-line regapp reverse rtos

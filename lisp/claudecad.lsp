@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.12")
+(setq cc:*version* "0.2.0")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -1123,6 +1123,46 @@
          (cc:fail bad))
        (reverse made)))))
 
+;; Undo a prepare-modify: delete the working copy C, put original E back untagged.
+(defun cc:unprepare (e c lay)
+  (if (and c (entget c)) (entdel c))
+  (cc:set-lock cc:*orig* nil)
+  (if (not (cc:entset e 8 lay)) (command "_.CHPROP" e "" "_LA" lay ""))
+  (cc:xd-clear e))
+
+;; Re-attach hatch E to its contours without redrawing it: work on a copy, use
+;; -HATCHEDIT ASsociate (keeps pattern, origin, scale, draw order), then split a hatch
+;; over several separate contours into one hatch per contour. Returns new hatches or ERR.
+(defun cc:reassoc (e groups chg desc / lay c all start made sep bad)
+  (setq lay (cdr (assoc 8 (entget e))))
+  (setq c (cc:prepare-modify e chg desc))
+  (cond
+    ((cc:failed-p c) c)
+    (T
+     (setq all (apply 'append groups))
+     (command "_.ZOOM" "_O" (cc:ss-of all) "")
+     (command "_.-HATCHEDIT" c "_AS" "_S" (cc:ss-of all) "")
+     (while (> (getvar "CMDACTIVE") 0) (command ""))
+     (cond
+       ((/= 1 (cdr (assoc 71 (entget c))))
+        (cc:unprepare e c lay)
+        (cc:fail "AutoCAD would not associate the hatch with its contour"))
+       ((> (length groups) 1)
+        (setq start (entlast))
+        (command "_.-HATCHEDIT" c "_H")
+        (while (> (getvar "CMDACTIVE") 0) (command ""))
+        (setq sep (cc:ents-after start))
+        (if (entget c) (setq sep (cons c sep)))
+        (foreach h sep
+          (if (not (cc:has-role h "new")) (cc:mark-new h chg lay desc))
+          (if (not (cc:has-role h "new")) (setq bad T)))
+        (if (or bad (< (length sep) (length groups)))
+          (progn (foreach h sep (if (entget h) (entdel h)))
+                 (cc:unprepare e nil lay)
+                 (cc:fail "AutoCAD would not split the hatch per contour"))
+          sep))
+       (T (list c))))))
+
 ;; park E as kept original; returns E, or nil (and leaves E untouched) when it cannot be tagged
 (defun cc:ghost (e chg desc / lay)
   (setq lay (cdr (assoc 8 (entget e))))
@@ -1157,10 +1197,10 @@
   out)
 
 ;; params: fix (T = act, nil = report only), color (ACI for uncertain hatches), change_id
-(defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip n-grp n-hid vc vs fixed unsure r chg c lockd lay used)
+(defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip n-grp n-hid n-def vc vs fixed unsure r chg c lockd lay used)
   (setq contours (cc:closed-contours)
         ss (ssget "_X" '((0 . "HATCH") (410 . "Model")))
-        i 0 n-ok 0 n-skip 0 n-grp 0 n-hid 0 vc (getvar "VIEWCTR") vs (getvar "VIEWSIZE")
+        i 0 n-ok 0 n-skip 0 n-grp 0 n-hid 0 n-def 0 vc (getvar "VIEWCTR") vs (getvar "VIEWSIZE")
         chg (if (cc:p p "change_id") (cc:p p "change_id") "hatch-assoc")
         c (if (cc:p p "color") (fix (cc:p p "color")) 30))
   (if ss
@@ -1168,11 +1208,14 @@
       (setq e (ssname ss i) i (1+ i))
       (setq lay (cdr (assoc 8 (entget e))))
       (setq lockd (= 4 (logand 4 (cdr (assoc 70 (tblsearch "LAYER" lay))))))
-      (setq plan (cond ((cc:layer-hidden lay) (list "hidden" nil nil))
+      (setq plan (cond ((and (cc:p p "limit") (>= (+ (length fixed) (length unsure)) (cc:p p "limit")))
+                        (list "deferred" nil nil))
+                       ((cc:layer-hidden lay) (list "hidden" nil nil))
                        ((and (not (cc:p p "groups")) (cc:groups-of e)) (list "grouped" nil nil))
                        (T (cc:hatch-plan e contours))))
       (cond
         ((= (car plan) "hidden") (setq n-hid (1+ n-hid)))
+        ((= (car plan) "deferred") (setq n-def (1+ n-def)))
         ((= (car plan) "grouped") (setq n-grp (1+ n-grp)))
         ((= (car plan) "ok") (setq n-ok (1+ n-ok)))
         ((= (car plan) "skip") (setq n-skip (1+ n-skip)))
@@ -1184,14 +1227,11 @@
          (setq used (append (apply 'append (caddr plan)) used))
          (if (cc:p p "fix")
            (progn
-             (setq r (cc:try 'cc:rehatch (list e (caddr plan) chg "Hatch re-made associative")))
+             (setq r (cc:try 'cc:reassoc (list e (caddr plan) chg "Hatch made associative")))
              (setq r (if (car r) (cadr r) (cc:fail (strcat "error: " (cc:str-safe (cadr r))))))
              (cond
                ((cc:failed-p r)
                 (setq unsure (cons (list e (cadr r) lay (cdr (assoc 2 (entget e)))) unsure)))
-               ((not (cc:ghost e chg "Hatch re-made associative"))
-                (foreach x r (entdel x))
-                (setq unsure (cons (list e "could not tag the old hatch" lay (cdr (assoc 2 (entget e)))) unsure)))
                (T (setq fixed (cons (list e r (caddr plan)) fixed)))))
            (setq fixed (cons (list e nil (caddr plan)) fixed))))
         (T (setq unsure (cons (list e (cadr plan) lay (cdr (assoc 2 (entget e)))) unsure))))))
@@ -1215,6 +1255,7 @@
           (cons "skipped_pending" (cc:jnum n-skip))
           (cons "skipped_in_group" (cc:jnum n-grp))
           (cons "skipped_hidden_layer" (cc:jnum n-hid))
+          (cons "not_reached_limit" (cc:jnum n-def))
           (cons "remade" (cc:jnum (length fixed)))
           (cons "uncertain" (cc:jnum (length unsure)))
           (cons "remade_list"
@@ -1406,13 +1447,16 @@
                             '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE" "HPNAME" "HPSCALE" "HPANG" "HPASSOC" "HPSEPARATE" "PICKSTYLE")))
         (setq clayer (getvar "CLAYER") edit (caddr entry))
         (defun *error* (m)
-          (while (> (getvar "CMDACTIVE") 0) (command))
-          (if edit (command "_.UNDO" "_End"))
-          (foreach s saved (cc:setv (car s) (cdr s)))
-          ;; still answer Claude, so it sees the error instead of a timeout
+          ;; answer Claude FIRST, so it sees the error instead of a timeout
           (cc:write-file (strcat (cc:dir) "result-" id ".json")
                          (strcat "{\"ok\":false,\"id\":" (cc:jstr id) ",\"error\":" (cc:jstr (strcat "AutoCAD error: " m)) "}"))
           (cc:write-file (strcat (cc:dir) "done-" id) "done")
+          (foreach s saved (cc:setv (car s) (cdr s)))
+          ;; (command) is not allowed inside *error*; command-s is
+          (if command-s
+            (progn
+              (while (> (getvar "CMDACTIVE") 0) (command-s))
+              (if edit (command-s "_.UNDO" "_End"))))
           (princ (strcat "\nClaudeCAD error: " m))
           (princ))
         (cc:setv "OSMODE" 0)
