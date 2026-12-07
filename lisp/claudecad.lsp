@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.6")
+(setq cc:*version* "0.1.7")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -901,6 +901,278 @@
            (cc:result-ents (cc:p p "change_id") (reverse made))))))))
 
 ;;; ------------------------------------------------------------------
+;;; Hatch audit: find non-associative hatches, re-create them associatively
+;;; on the closed contours they were made from, colour the ones it cannot match
+;;; ------------------------------------------------------------------
+
+(setq cc:*htol* 0.01)
+
+;; add point to list unless an equal point (tolerance) is already there
+(defun cc:pt-add (pt lst / hit)
+  (setq pt (list (car pt) (cadr pt)))
+  (foreach q lst (if (equal q pt cc:*htol*) (setq hit T)))
+  (if hit lst (cons pt lst)))
+
+(defun cc:bbox (pts / x0 y0 x1 y1)
+  (foreach p pts
+    (if (or (not x0) (< (car p) x0)) (setq x0 (car p)))
+    (if (or (not y0) (< (cadr p) y0)) (setq y0 (cadr p)))
+    (if (or (not x1) (> (car p) x1)) (setq x1 (car p)))
+    (if (or (not y1) (> (cadr p) y1)) (setq y1 (cadr p))))
+  (if x0 (list x0 y0 x1 y1)))
+
+(defun cc:bb-equal (a b) (and a b (equal a b cc:*htol*)))
+
+;; a inside b (bounding boxes, b larger)
+(defun cc:bb-inside (a b)
+  (and (>= (car a) (- (car b) cc:*htol*)) (>= (cadr a) (- (cadr b) cc:*htol*))
+       (<= (caddr a) (+ (caddr b) cc:*htol*)) (<= (cadddr a) (+ (cadddr b) cc:*htol*))
+       (not (cc:bb-equal a b))))
+
+;; Parse the boundary loops of a HATCH entity list.
+;; Returns list of loops: (flags points sources circle) where points are the corner points,
+;; sources the associated boundary enames, circle (center radius) for a single full-circle edge.
+(defun cc:hatch-loops (d / in loops cur poly etype pts srcs circ arcs c r a1 a2)
+  (foreach g d
+    (cond
+      ((and (= (car g) 100) (= (cdr g) "AcDbHatch")) (setq in 'pre))
+      ((not in) nil)
+      ((= in 'done) nil)
+      ((and (eq in 'pre) (= (car g) 91)) (setq in 'loops))
+      ((not (eq in 'loops)) nil)
+      ((= (car g) 75)
+       (if cur (setq loops (cons (list (car cur) pts srcs circ arcs) loops)))
+       (setq cur nil in 'done))
+      ((= (car g) 92)
+       (if cur (setq loops (cons (list (car cur) pts srcs circ arcs) loops)))
+       (setq cur (list (cdr g)) poly (= 2 (logand 2 (cdr g))) etype nil pts nil srcs nil circ nil arcs 0))
+      ((= (car g) 330) (setq srcs (cons (cdr g) srcs)))
+      (poly
+       (if (= (car g) 10) (setq pts (cc:pt-add (cdr g) pts))))
+      ((= (car g) 72) (setq etype (cdr g) c nil r nil a1 nil a2 nil))
+      ((= etype 1)
+       (if (member (car g) '(10 11)) (setq pts (cc:pt-add (cdr g) pts))))
+      ((= etype 2)
+       (cond ((= (car g) 10) (setq c (cdr g)))
+             ((= (car g) 40) (setq r (cdr g)))
+             ((= (car g) 50) (setq a1 (cdr g)))
+             ((= (car g) 51) (setq a2 (cdr g)))
+             ;; arc end points are shared with the neighbouring line edges; a full arc is a circle
+             ((= (car g) 73)
+              (setq arcs (1+ arcs))
+              (if (or (equal (abs (- a2 a1)) 360.0 1e-6) (equal (abs (- a2 a1)) (* 2 pi) 1e-9))
+                (setq circ (list (list (car c) (cadr c)) r))))))
+      ((member etype '(3 4)) (setq arcs -1000))))  ; ellipse/spline edge: cannot match reliably
+  (reverse loops))
+
+;; closed contour candidates in model space: (ename bbox points circle)
+(defun cc:closed-contours (/ ss i e d out pts)
+  (setq ss (ssget "_X" '((410 . "Model") (-4 . "<OR") (0 . "CIRCLE")
+                         (-4 . "<AND") (0 . "LWPOLYLINE") (-4 . "&") (70 . 1) (-4 . "AND>")
+                         (-4 . "OR>"))) i 0)
+  (if ss
+    (while (< i (sslength ss))
+      (setq e (ssname ss i) d (entget e) i (1+ i))
+      (if (not (member (strcase (cdr (assoc 8 d))) (list cc:*review* cc:*orig*)))
+        (if (= (cdr (assoc 0 d)) "CIRCLE")
+          (setq out (cons (list e nil nil (list (cc:p2 (cdr (assoc 10 d))) (cdr (assoc 40 d)))) out))
+          (progn
+            (setq pts nil)
+            (foreach g d (if (= (car g) 10) (setq pts (cc:pt-add (cdr g) pts))))
+            (setq out (cons (list e (cc:bbox pts) pts nil) out)))))))
+  out)
+
+;; closed contours that match a loop exactly (same corner points)
+(defun cc:loop-matches (loop contours / pts circ bb out ok)
+  (setq pts (cadr loop) circ (cadddr loop) bb (cc:bbox pts))
+  (foreach k contours
+    (cond
+      ((and circ (cadddr k))
+       (if (and (equal (car circ) (car (cadddr k)) cc:*htol*)
+                (equal (cadr circ) (cadr (cadddr k)) cc:*htol*))
+         (setq out (cons (car k) out))))
+      ((and (not circ) pts (cadr k) (cc:bb-equal bb (cadr k))
+            (= (length pts) (length (caddr k))))
+       (setq ok T)
+       (foreach p pts (if (not (cc:pt-in p (caddr k))) (setq ok nil)))
+       (if ok (setq out (cons (car k) out))))))
+  out)
+
+(defun cc:pt-in (p lst / hit)
+  (foreach q lst (if (equal p q cc:*htol*) (setq hit T)))
+  hit)
+
+;; enames of a loop's source boundaries that still exist
+(defun cc:live (enames / out)
+  (foreach e enames (if (and e (entget e)) (setq out (cons e out))))
+  out)
+
+(defun cc:hatch-associative-p (d loops / ok)
+  (setq ok (= 1 (cdr (assoc 71 d))))
+  (foreach l loops (if (not (cc:live (caddr l))) (setq ok nil)))
+  ok)
+
+;; Analyse one hatch. Returns (status reason groups) with status "ok" | "fix" | "uncertain";
+;; groups = list of boundary-ename lists, one hatch per group (outer contour + its islands).
+(defun cc:hatch-plan (e contours / d loops chosen bbs outer groups reason m lay)
+  (setq d (entget e) lay (cdr (assoc 8 d)))
+  (setq loops (cc:hatch-loops d))
+  (cond
+    ((cc:xd-get e) (list "skip" "pending Claude change" nil))
+    ((null loops) (list "uncertain" "no boundary loops" nil))
+    ((cc:hatch-associative-p d loops) (list "ok" nil nil))
+    ((and (assoc 450 d) (= 1 (cdr (assoc 450 d)))) (list "uncertain" "gradient fill" nil))
+    ((= 0 (cdr (assoc 76 d))) (list "uncertain" "user-defined pattern" nil))
+    (T
+     (foreach l loops
+       (if (not reason)
+         (cond
+           ((< (nth 4 l) 0) (setq reason "ellipse or spline edge"))
+           (T
+            (setq m (cc:loop-matches l contours))
+            (cond ((null m) (setq reason "no closed contour matches"))
+                  ((> (length m) 1)
+                   ;; identical stacked contours: prefer one that is not on a hatch layer
+                   (setq chosen (cons (cc:prefer m) chosen)))
+                  (T (setq chosen (cons (car m) chosen))))))))
+     (if reason
+       (list "uncertain" reason nil)
+       (progn
+         (setq chosen (reverse chosen))
+         ;; group islands with their outer contour (bounding-box nesting)
+         (setq bbs (mapcar '(lambda (k) (cons k (cc:ent-bbox k))) chosen))
+         (foreach b bbs
+           (if (not (cc:contained-by b bbs))
+             (setq outer (cons b outer))))
+         (foreach o (reverse outer)
+           (setq groups
+             (cons (cons (car o)
+                         (mapcar 'car
+                           (vl-remove-if-cc '(lambda (b) (or (eq (car b) (car o)) (not (cc:bb-inside (cdr b) (cdr o)))))
+                                            bbs)))
+                   groups)))
+         (list "fix" nil (reverse groups)))))))
+
+(defun cc:prefer (enames / best)
+  (foreach e enames
+    (if (and (not best) (not (wcmatch (strcase (cdr (assoc 8 (entget e)))) "*HATCH*,*ARCERING*")))
+      (setq best e)))
+  (if best best (car enames)))
+
+(defun cc:ent-bbox (e / d pts)
+  (setq d (entget e))
+  (if (= (cdr (assoc 0 d)) "CIRCLE")
+    (list (- (cadr (assoc 10 d)) (cdr (assoc 40 d))) (- (caddr (assoc 10 d)) (cdr (assoc 40 d)))
+          (+ (cadr (assoc 10 d)) (cdr (assoc 40 d))) (+ (caddr (assoc 10 d)) (cdr (assoc 40 d))))
+    (progn (foreach g d (if (= (car g) 10) (setq pts (cons (cdr g) pts)))) (cc:bbox pts))))
+
+(defun cc:contained-by (b bbs / hit)
+  (foreach o bbs (if (and (not (eq (car o) (car b))) (cc:bb-inside (cdr b) (cdr o))) (setq hit T)))
+  hit)
+
+;; re-create hatch E on the boundary groups; returns list of new hatch enames or ERR
+(defun cc:rehatch (e groups chg desc / d lay last new made bad pat)
+  (setq d (entget e) lay (cdr (assoc 8 d)) pat (cdr (assoc 2 d)))
+  (cc:setv "HPNAME" pat)
+  (cond
+    ((/= (strcase (getvar "HPNAME")) (strcase pat))
+     (cc:fail (strcat "pattern " pat " not available")))
+    (T
+     (if (/= pat "SOLID")
+       (progn (cc:setv "HPSCALE" (cdr (assoc 41 d)))
+              (cc:setv "HPANG" (cdr (assoc 52 d)))))
+     (cc:setv "HPASSOC" 1)
+     (cc:setv "HPSEPARATE" 0)
+     (foreach g groups
+       (if (not bad)
+         (progn
+           (setq last (entlast))
+           (command "_.-HATCH" "_S" (cc:ss-of g) "" "")
+           (while (> (getvar "CMDACTIVE") 0) (command ""))
+           (setq new (entlast))
+           (if (or (equal new last) (/= (cdr (assoc 0 (entget new))) "HATCH"))
+             (setq bad T)
+             (progn
+               ;; keep the old hatch's look
+               (foreach code '(62 420 6 370 440)
+                 (if (assoc code d) (cc:entset new code (cdr (assoc code d)))))
+               (cc:mark-new new chg lay desc)
+               (setq made (cons new made)))))))
+     (if bad
+       (progn (foreach m made (entdel m)) (cc:fail "AutoCAD could not hatch the contour"))
+       (reverse made)))))
+
+(defun cc:ghost (e chg desc / lay)
+  (setq lay (cdr (assoc 8 (entget e))))
+  (cc:set-lock cc:*orig* nil)
+  (cc:entset e 8 cc:*orig*)
+  (cc:xd-set e "ghost" chg lay desc))
+
+(defun cc:hjson (e) (cc:jstr (cdr (assoc 5 (entget e)))))
+
+;; params: fix (T = act, nil = report only), color (ACI for uncertain hatches), change_id
+(defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip fixed unsure r chg c lockd lay)
+  (setq contours (cc:closed-contours)
+        ss (ssget "_X" '((0 . "HATCH") (410 . "Model")))
+        i 0 n-ok 0 n-skip 0
+        chg (if (cc:p p "change_id") (cc:p p "change_id") "hatch-assoc")
+        c (if (cc:p p "color") (fix (cc:p p "color")) 30))
+  (if ss
+    (while (< i (sslength ss))
+      (setq e (ssname ss i) i (1+ i))
+      (setq lay (cdr (assoc 8 (entget e))))
+      (setq lockd (= 4 (logand 4 (cdr (assoc 70 (tblsearch "LAYER" lay))))))
+      (setq plan (cc:hatch-plan e contours))
+      (cond
+        ((= (car plan) "ok") (setq n-ok (1+ n-ok)))
+        ((= (car plan) "skip") (setq n-skip (1+ n-skip)))
+        ((and lockd (cc:p p "fix"))
+         (setq unsure (cons (list e "layer is locked" lay (cdr (assoc 2 (entget e)))) unsure)))
+        ((= (car plan) "fix")
+         (if (cc:p p "fix")
+           (progn
+             (setq r (cc:rehatch e (caddr plan) chg "Hatch re-made associative"))
+             (if (cc:failed-p r)
+               (setq unsure (cons (list e (cadr r) lay (cdr (assoc 2 (entget e)))) unsure))
+               (progn (cc:ghost e chg "Hatch re-made associative")
+                      (setq fixed (cons (list e r (caddr plan)) fixed)))))
+           (setq fixed (cons (list e nil (caddr plan)) fixed))))
+        (T (setq unsure (cons (list e (cadr plan) lay (cdr (assoc 2 (entget e)))) unsure))))))
+  ;; colour the uncertain ones (on a copy, so reject restores the original)
+  (if (cc:p p "fix")
+    (setq unsure
+      (mapcar '(lambda (u / r)
+                 (if (= (cadr u) "layer is locked")
+                   u
+                   (progn
+                     (setq r (cc:prepare-modify (car u) (strcat chg "-check") (strcat "Hatch to check: " (cadr u))))
+                     (if (cc:failed-p r)
+                       u
+                       (progn (cc:entset r 62 c) (cons r (cdr u)))))))
+              unsure)))
+  (cc:set-lock cc:*orig* T)
+  (cc:jobj
+    (list (cons "fix_applied" (cc:jbool (cc:p p "fix")))
+          (cons "associative_ok" (cc:jnum n-ok))
+          (cons "skipped_pending" (cc:jnum n-skip))
+          (cons "remade" (cc:jnum (length fixed)))
+          (cons "uncertain" (cc:jnum (length unsure)))
+          (cons "remade_list"
+                (cc:jarr (mapcar '(lambda (f)
+                                    (cc:jobj (list (cons "old" (cc:hjson (car f)))
+                                                   (cons "new" (if (cadr f) (cc:jarr (mapcar 'cc:hjson (cadr f)))))
+                                                   (cons "contours" (cc:jarr (mapcar '(lambda (g) (cc:jarr (mapcar 'cc:hjson g)))
+                                                                                     (caddr f)))))))
+                                 (reverse fixed))))
+          (cons "uncertain_list"
+                (cc:jarr (mapcar '(lambda (u)
+                                    (cc:jobj (list (cons "handle" (cc:hjson (car u)))
+                                                   (cons "layer" (cc:jstr (caddr u)))
+                                                   (cons "pattern" (cc:jstr (cadddr u)))
+                                                   (cons "reason" (cc:jstr (cadr u))))))
+                                 (reverse unsure)))))))
+
+;;; ------------------------------------------------------------------
 ;;; Review: list / accept / reject
 ;;; ------------------------------------------------------------------
 
@@ -1045,7 +1317,8 @@
         (list "offset" 'cc:op-offset T)
         (list "stretch" 'cc:op-stretch T)
         (list "set_vertices" 'cc:op-set-vertices T)
-        (list "hatch" 'cc:op-hatch T)))
+        (list "hatch" 'cc:op-hatch T)
+        (list "hatch_audit" 'cc:op-hatch-audit T)))
 
 (defun cc:read-request (path / f line txt)
   (setq f (cc:open path "r") txt "")
@@ -1070,7 +1343,7 @@
        (T
         (setq cc:*last-id* id)
         (setq saved (mapcar '(lambda (v) (cons v (getvar v)))
-                            '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE" "HPNAME" "HPSCALE" "HPANG" "HPASSOC")))
+                            '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE" "HPNAME" "HPSCALE" "HPANG" "HPASSOC" "HPSEPARATE")))
         (setq clayer (getvar "CLAYER"))
         (defun *error* (m)
           (foreach s saved (cc:setv (car s) (cdr s)))

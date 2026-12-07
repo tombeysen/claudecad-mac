@@ -394,6 +394,17 @@ def add_hatch(layer: str, boundary_handles: list[str], pattern: str, description
                                                    "pattern": pattern, "scale": scale, "angle": angle})
 
 
+@mcp.tool()
+def hatch_audit(fix: bool = False, color: int = 30, change_id: str = "hatch-assoc") -> dict:
+    """Check every hatch in model space for associativity.
+    fix=False: report only. fix=True: re-create each non-associative hatch on the closed contour(s) it
+    exactly covers (same pattern, scale, angle, layer, colour; one hatch per contour, islands kept), the old
+    hatch is kept for review; hatches without an exact closed contour get colour `color` (change
+    '<change_id>-check') so the user can pick their contours. Can take a minute on big drawings."""
+    return call("hatch_audit", {"fix": fix, "color": color, "change_id": change_id,
+                                "description": "Hatch associativity check"}, timeout=300)
+
+
 def main() -> None:
     mcp.run()
 
