@@ -12,10 +12,11 @@
 ;;; Review model: Claude's new/modified geometry sits on _CLAUDE_REVIEW with
 ;;; xdata (role "new", change id, target layer, description). Originals that
 ;;; Claude modified or erased are kept as "ghost" copies on the locked layer
-;;; _CLAUDE_ORIGINAL. Accept: new -> target layer, ghosts deleted.
-;;; Reject: new deleted, ghosts restored to their original layer.
+;;; _CLAUDE_ORIGINAL (the original object itself, so its handle and hatch /
+;;; dimension associations survive). Accept: new -> target layer, originals deleted.
+;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.1")
+(setq cc:*version* "0.1.2")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -205,26 +206,28 @@
   (cc:xd-set e "new" chg target desc)
   e)
 
-;; Before Claude modifies an existing object: keep a ghost copy of the
-;; original and move the object itself to the review layer.
-;; Returns the entity, or an ERR list.
-(defun cc:prepare-modify (e chg desc / xd lay g)
+;; Before Claude modifies an existing object: the ORIGINAL object (same handle,
+;; untouched geometry, hatch/dimension associations intact) is parked on the locked
+;; layer _CLAUDE_ORIGINAL; Claude works on an in-place copy on _CLAUDE_REVIEW.
+;; Reject puts the untouched original back on its layer; accept deletes it.
+;; Returns the entity Claude should edit (the copy), or an ERR list.
+(defun cc:prepare-modify (e chg desc / xd lay c)
   (setq xd (cc:xd-get e))
   (cond
     ((and xd (= (car xd) "new")) e)
     ((and xd (= (car xd) "ghost"))
-     (cc:fail "That object is a kept original (ghost); accept or reject its change first"))
+     (cc:fail "That object is a kept original; accept or reject its change first"))
     (T
      (setq lay (cdr (assoc 8 (entget e))))
      (cc:set-lock cc:*orig* nil)
-     (setq g (cc:copy-inplace e))
-     (if (not g)
-       (cc:fail (strcat "Could not copy original on layer " lay " (is it locked?)"))
+     (setq c (cc:copy-inplace e))
+     (if (not c)
+       (cc:fail (strcat "Could not copy object on layer " lay " (is the layer locked?)"))
        (progn
-         (cc:entset g 8 cc:*orig*)
-         (cc:xd-set g "ghost" chg lay desc)
-         (cc:mark-new e chg lay desc)
-         e)))))
+         (cc:mark-new c chg lay desc)
+         (cc:entset e 8 cc:*orig*)
+         (cc:xd-set e "ghost" chg lay desc)
+         c)))))
 
 (defun cc:handles->ents (hs / e out bad)
   (foreach h hs
@@ -691,7 +694,7 @@
         (if (not (cc:failed-p r))
           (progn
             (setq r (cc:prepare-modify e (cc:p p "change_id") (cc:p p "description")))
-            (if (not (cc:failed-p r)) (setq out (cons e out))))))
+            (if (not (cc:failed-p r)) (setq out (cons r out))))))
       (cc:set-lock cc:*orig* T)
       (if (cc:failed-p r) r (reverse out)))))
 
@@ -788,7 +791,7 @@
 
 ;; params: window (x1 y1 x2 y2), displacement. Stretches everything the
 ;; crossing window touches (like the STRETCH command), keeping ghosts.
-(defun cc:op-stretch (p / win p1 p2 m ss i ents r)
+(defun cc:op-stretch (p / win p1 p2 m ss i ents r copies)
   (setq win (cc:p p "window")
         p1 (list (min (nth 0 win) (nth 2 win)) (min (nth 1 win) (nth 3 win)) 0.0)
         p2 (list (max (nth 0 win) (nth 2 win)) (max (nth 1 win) (nth 3 win)) 0.0)
@@ -803,14 +806,18 @@
       (while (< i (sslength ss)) (setq ents (cons (ssname ss i) ents) i (1+ i)))
       (foreach e ents
         (if (not (cc:failed-p r))
-          (setq r (cc:prepare-modify e (cc:p p "change_id") (cc:p p "description")))))
+          (progn
+            (setq r (cc:prepare-modify e (cc:p p "change_id") (cc:p p "description")))
+            (if (not (cc:failed-p r)) (setq copies (cons r copies))))))
+      ;; originals are now on the locked layer, so the crossing window only
+      ;; catches the copies
       (cc:set-lock cc:*orig* T)
       (if (cc:failed-p r)
         (progn (command "_.ZOOM" "_P") r)
         (progn
           (command "_.STRETCH" "_C" p1 p2 "" "_non" '(0.0 0.0 0.0) "_non" (cc:p3 (cc:p p "displacement")))
           (command "_.ZOOM" "_P")
-          (cc:result-ents (cc:p p "change_id") ents))))))
+          (cc:result-ents (cc:p p "change_id") (reverse copies)))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Review: list / accept / reject
