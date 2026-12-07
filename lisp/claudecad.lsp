@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.4")
+(setq cc:*version* "0.1.5")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -855,8 +855,8 @@
   (reverse out))
 
 ;; params: handles (closed boundary objects), pattern, scale, angle, layer
-;; Creates an associative hatch with the existing pattern definition.
-(defun cc:op-hatch (p / err ents last e)
+;; Creates one associative hatch per boundary with the existing pattern definition.
+(defun cc:op-hatch (p / err ents last e made bad)
   (setq ents (cc:handles->ents (cc:p p "handles")))
   (cond
     ((setq err (cc:layer-err (cc:p p "layer"))) (cc:fail err))
@@ -869,15 +869,22 @@
          (cc:setv "HPSCALE" (float (if (cc:p p "scale") (cc:p p "scale") 1.0)))
          (cc:setv "HPANG" (cc:d2r (if (cc:p p "angle") (cc:p p "angle") 0.0)))
          (cc:setv "HPASSOC" 1)
-         (setq last (entlast))
-         (command "_.-HATCH" "_S" (cc:ss-of ents) "" "")
-         (while (> (getvar "CMDACTIVE") 0) (command ""))
-         (setq e (entlast))
-         (if (or (equal e last) (/= (cdr (assoc 0 (entget e))) "HATCH"))
-           (cc:fail "Hatch was not created (are the boundaries closed?)")
-           (progn
-             (cc:mark-new e (cc:p p "change_id") (cc:p p "layer") (cc:p p "description"))
-             (cc:result-ents (cc:p p "change_id") (list e)))))))))
+         ;; one separate hatch per contour (tom's rule), each associative
+         (foreach b ents
+           (if (not bad)
+             (progn
+               (setq last (entlast))
+               (command "_.-HATCH" "_S" b "" "")
+               (while (> (getvar "CMDACTIVE") 0) (command ""))
+               (setq e (entlast))
+               (if (or (equal e last) (/= (cdr (assoc 0 (entget e))) "HATCH"))
+                 (setq bad (cdr (assoc 5 (entget b))))
+                 (progn
+                   (cc:mark-new e (cc:p p "change_id") (cc:p p "layer") (cc:p p "description"))
+                   (setq made (cons e made)))))))
+         (if bad
+           (cc:fail (strcat "Hatch was not created for boundary " bad " (is it closed?)"))
+           (cc:result-ents (cc:p p "change_id") (reverse made))))))))
 
 ;;; ------------------------------------------------------------------
 ;;; Review: list / accept / reject

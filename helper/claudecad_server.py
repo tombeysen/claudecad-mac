@@ -387,7 +387,8 @@ def set_polyline_vertices(handle: str, vertices: list[list[float]], description:
 @mcp.tool()
 def add_hatch(layer: str, boundary_handles: list[str], pattern: str, description: str, scale: float = 1.0,
               angle: float = 0.0, change_id: str | None = None) -> dict:
-    """Create an associative hatch inside closed boundary objects (e.g. new wall outlines). Use the pattern,
+    """Create associative hatches inside closed boundary objects (e.g. new wall outlines): one separate hatch
+    per boundary, never one hatch over several contours. Use the pattern,
     scale and angle of the existing hatch you replace (query it first). The pattern must exist on the Mac."""
     return _edit("hatch", change_id, description, {"layer": layer, "handles": boundary_handles,
                                                    "pattern": pattern, "scale": scale, "angle": angle})
