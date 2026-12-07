@@ -126,6 +126,67 @@ def _trigger() -> tuple[str | None, str | None]:
     return prev, None
 
 
+# ----------------------------------------------------------------------
+# Background trigger: post the keystrokes straight to the AutoCAD process
+# (CGEventPostToPid) without bringing it to the front. Experimental.
+# Mode is read per call from ~/ClaudeCAD/trigger_mode (keystroke|background|manual),
+# falling back to CLAUDECAD_TRIGGER, so it can be switched without a restart.
+# ----------------------------------------------------------------------
+
+def _trigger_mode() -> str:
+    try:
+        m = (QUEUE.parent / "trigger_mode").read_text(encoding="utf-8").strip().lower()
+        if m in ("keystroke", "background", "manual"):
+            return m
+    except OSError:
+        pass
+    return TRIGGER
+
+
+def _autocad_pid() -> int | None:
+    try:
+        r = _osascript(f'tell application "System Events" to get unix id of first application process whose name contains "AutoCAD"')
+        return int(r.stdout.strip())
+    except Exception:
+        return None
+
+
+def _trigger_background() -> str | None:
+    """Returns an error string, or None when the keys were posted."""
+    import ctypes
+    import ctypes.util
+    pid = _autocad_pid()
+    if not pid:
+        return "AutoCAD is not running."
+    try:
+        cg = ctypes.cdll.LoadLibrary(ctypes.util.find_library("ApplicationServices"))
+        cg.CGEventCreateKeyboardEvent.restype = ctypes.c_void_p
+        cg.CGEventCreateKeyboardEvent.argtypes = [ctypes.c_void_p, ctypes.c_uint16, ctypes.c_bool]
+        cg.CGEventKeyboardSetUnicodeString.argtypes = [ctypes.c_void_p, ctypes.c_ulong, ctypes.POINTER(ctypes.c_uint16)]
+        cg.CGEventPostToPid.argtypes = [ctypes.c_int, ctypes.c_void_p]
+        cf = ctypes.cdll.LoadLibrary(ctypes.util.find_library("CoreFoundation"))
+        cf.CFRelease.argtypes = [ctypes.c_void_p]
+
+        def post(keycode: int, ch: str | None) -> None:
+            for down in (True, False):
+                ev = cg.CGEventCreateKeyboardEvent(None, keycode, down)
+                if ch:
+                    buf = (ctypes.c_uint16 * 1)(ord(ch))
+                    cg.CGEventKeyboardSetUnicodeString(ev, 1, buf)
+                cg.CGEventPostToPid(pid, ev)
+                cf.CFRelease(ev)
+                time.sleep(0.02)
+
+        for ch in TRIGGER_COMMAND:
+            post(0, ch)
+            time.sleep(0.03)
+        post(36, None)  # Return
+        _log(f"background keys posted to pid {pid}")
+    except Exception as e:  # noqa: BLE001
+        return f"Background trigger failed ({e})."
+    return None
+
+
 def _restore_focus(prev: str | None) -> None:
     if prev and prev != APP:
         try:
@@ -147,9 +208,12 @@ def call(op: str, params: dict | None = None, timeout: float = 30.0) -> dict:
         result = QUEUE / f"result-{rid}.json"
 
         prev, trig_err = (None, None)
-        if TRIGGER == "keystroke":
+        mode = _trigger_mode()
+        if mode == "keystroke":
             prev, trig_err = _trigger()
-        deadline = time.time() + (timeout if TRIGGER == "keystroke" and not trig_err else max(timeout, 120))
+        elif mode == "background":
+            trig_err = _trigger_background()
+        deadline = time.time() + (timeout if mode != "manual" and not trig_err else max(timeout, 120))
         try:
             while time.time() < deadline:
                 if done.exists():
@@ -161,6 +225,9 @@ def call(op: str, params: dict | None = None, timeout: float = 30.0) -> dict:
         finally:
             _restore_focus(prev)
         req.unlink(missing_ok=True)
+        if mode == "background" and not trig_err:
+            trig_err = ("AutoCAD did not react to the background trigger. Either it ignores keys while in the "
+                        "background, or it is busy. Type CLAUDERUN in AutoCAD, or switch ~/ClaudeCAD/trigger_mode to keystroke.")
         hint = trig_err or ("AutoCAD did not answer. Check that the drawing is open, claudecad.lsp is "
                             "loaded (type CC: it should say 'nothing queued'), and AutoCAD is not busy in a command or dialog.")
         return {"ok": False, "error": "timeout", "hint": hint}
