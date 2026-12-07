@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.11")
+(setq cc:*version* "0.1.12")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -986,7 +986,8 @@
   (if ss
     (while (< i (sslength ss))
       (setq e (ssname ss i) d (entget e) i (1+ i))
-      (if (not (member (strcase (cdr (assoc 8 d))) (list cc:*review* cc:*orig*)))
+      (if (and (not (member (strcase (cdr (assoc 8 d))) (list cc:*review* cc:*orig*)))
+               (not (cc:layer-hidden (cdr (assoc 8 d)))))
         (if (= (cdr (assoc 0 d)) "CIRCLE")
           (setq out (cons (list e nil nil (list (cc:p2 (cdr (assoc 10 d))) (cdr (assoc 40 d)))) out))
           (progn
@@ -1100,6 +1101,8 @@
        (if (not bad)
          (progn
            (setq new (entlast))
+           ;; hatch boundary detection only works reliably on what is on screen
+           (command "_.ZOOM" "_O" (cc:ss-of g) "")
            (command "_.-HATCH" "_S" (cc:ss-of g) "" "")
            (while (> (getvar "CMDACTIVE") 0) (command ""))
            (if (or (equal new (entlast)) (/= (cdr (assoc 0 (entget (entlast)))) "HATCH"))
@@ -1139,6 +1142,11 @@
   (foreach g groups (foreach b g (if (member b used) (setq hit T))))
   hit)
 
+;; true when layer LAY is off or frozen
+(defun cc:layer-hidden (lay / d)
+  (setq d (tblsearch "LAYER" lay))
+  (or (not d) (minusp (cdr (assoc 62 d))) (= 1 (logand 1 (cdr (assoc 70 d))))))
+
 ;; GROUP objects that E belongs to (from its persistent reactors)
 (defun cc:groups-of (e / d in out o)
   (foreach g (entget e)
@@ -1149,10 +1157,10 @@
   out)
 
 ;; params: fix (T = act, nil = report only), color (ACI for uncertain hatches), change_id
-(defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip n-grp fixed unsure r chg c lockd lay used)
+(defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip n-grp n-hid vc vs fixed unsure r chg c lockd lay used)
   (setq contours (cc:closed-contours)
         ss (ssget "_X" '((0 . "HATCH") (410 . "Model")))
-        i 0 n-ok 0 n-skip 0 n-grp 0
+        i 0 n-ok 0 n-skip 0 n-grp 0 n-hid 0 vc (getvar "VIEWCTR") vs (getvar "VIEWSIZE")
         chg (if (cc:p p "change_id") (cc:p p "change_id") "hatch-assoc")
         c (if (cc:p p "color") (fix (cc:p p "color")) 30))
   (if ss
@@ -1160,10 +1168,11 @@
       (setq e (ssname ss i) i (1+ i))
       (setq lay (cdr (assoc 8 (entget e))))
       (setq lockd (= 4 (logand 4 (cdr (assoc 70 (tblsearch "LAYER" lay))))))
-      (setq plan (if (and (not (cc:p p "groups")) (cc:groups-of e))
-                   (list "grouped" nil nil)
-                   (cc:hatch-plan e contours)))
+      (setq plan (cond ((cc:layer-hidden lay) (list "hidden" nil nil))
+                       ((and (not (cc:p p "groups")) (cc:groups-of e)) (list "grouped" nil nil))
+                       (T (cc:hatch-plan e contours))))
       (cond
+        ((= (car plan) "hidden") (setq n-hid (1+ n-hid)))
         ((= (car plan) "grouped") (setq n-grp (1+ n-grp)))
         ((= (car plan) "ok") (setq n-ok (1+ n-ok)))
         ((= (car plan) "skip") (setq n-skip (1+ n-skip)))
@@ -1199,11 +1208,13 @@
                        (progn (cc:entset r 62 c) (cons r (cdr u)))))))
               unsure)))
   (cc:set-lock cc:*orig* T)
+  (if (cc:p p "fix") (command "_.ZOOM" "_C" vc vs))
   (cc:jobj
     (list (cons "fix_applied" (cc:jbool (cc:p p "fix")))
           (cons "associative_ok" (cc:jnum n-ok))
           (cons "skipped_pending" (cc:jnum n-skip))
           (cons "skipped_in_group" (cc:jnum n-grp))
+          (cons "skipped_hidden_layer" (cc:jnum n-hid))
           (cons "remade" (cc:jnum (length fixed)))
           (cons "uncertain" (cc:jnum (length unsure)))
           (cons "remade_list"
