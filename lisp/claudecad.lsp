@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.2.0")
+(setq cc:*version* "0.2.1")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -1205,10 +1205,11 @@
         c (if (cc:p p "color") (fix (cc:p p "color")) 30))
   (if ss
     (while (< i (sslength ss))
-      (setq e (ssname ss i) i (1+ i))
-      (setq lay (cdr (assoc 8 (entget e))))
-      (setq lockd (= 4 (logand 4 (cdr (assoc 70 (tblsearch "LAYER" lay))))))
-      (setq plan (cond ((and (cc:p p "limit") (>= (+ (length fixed) (length unsure)) (cc:p p "limit")))
+      (setq e (ssname ss i) i (1+ i) cc:*cur* e)
+      (setq lay (if (entget e) (cdr (assoc 8 (entget e)))))
+      (setq lockd (and lay (= 4 (logand 4 (cdr (assoc 70 (tblsearch "LAYER" lay)))))))
+      (setq plan (cond ((not lay) (list "gone" nil nil))
+                       ((and (cc:p p "limit") (>= (length fixed) (cc:p p "limit")))
                         (list "deferred" nil nil))
                        ((cc:layer-hidden lay) (list "hidden" nil nil))
                        ((and (not (cc:p p "groups")) (cc:groups-of e)) (list "grouped" nil nil))
@@ -1216,6 +1217,7 @@
       (cond
         ((= (car plan) "hidden") (setq n-hid (1+ n-hid)))
         ((= (car plan) "deferred") (setq n-def (1+ n-def)))
+        ((= (car plan) "gone") nil)
         ((= (car plan) "grouped") (setq n-grp (1+ n-grp)))
         ((= (car plan) "ok") (setq n-ok (1+ n-ok)))
         ((= (car plan) "skip") (setq n-skip (1+ n-skip)))
@@ -1442,14 +1444,14 @@
      (cond
        ((= id cc:*last-id*) (princ "\nClaudeCAD: request already processed."))
        (T
-        (setq cc:*last-id* id)
+        (setq cc:*last-id* id cc:*cur* nil)
         (setq saved (mapcar '(lambda (v) (cons v (getvar v)))
                             '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE" "HPNAME" "HPSCALE" "HPANG" "HPASSOC" "HPSEPARATE" "PICKSTYLE")))
         (setq clayer (getvar "CLAYER") edit (caddr entry))
         (defun *error* (m)
           ;; answer Claude FIRST, so it sees the error instead of a timeout
           (cc:write-file (strcat (cc:dir) "result-" id ".json")
-                         (strcat "{\"ok\":false,\"id\":" (cc:jstr id) ",\"error\":" (cc:jstr (strcat "AutoCAD error: " m)) "}"))
+                         (strcat "{\"ok\":false,\"id\":" (cc:jstr id) ",\"error\":" (cc:jstr (strcat "AutoCAD error: " m (if (and cc:*cur* (entget cc:*cur*)) (strcat " (while on object " (cdr (assoc 5 (entget cc:*cur*))) ")") ""))) "}"))
           (cc:write-file (strcat (cc:dir) "done-" id) "done")
           (foreach s saved (cc:setv (car s) (cdr s)))
           ;; (command) is not allowed inside *error*; command-s is
