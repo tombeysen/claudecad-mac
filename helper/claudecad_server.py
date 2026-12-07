@@ -372,6 +372,27 @@ def stretch(window: list[float], displacement: list[float], description: str,
     return _edit("stretch", change_id, description, {"window": window, "displacement": displacement})
 
 
+@mcp.tool()
+def set_polyline_vertices(handle: str, vertices: list[list[float]], description: str,
+                          bulges: list[float] | None = None, closed: bool | None = None,
+                          change_id: str | None = None) -> dict:
+    """Replace all vertices of a lightweight polyline (e.g. cut an opening into a wall outline, extend a board).
+    The original is kept for review; layer, linetype and width are preserved. closed: None keeps the current state."""
+    params = {"handle": handle, "vertices": vertices, "bulges": bulges}
+    if closed is not None:
+        params["closed"] = closed
+    return _edit("set_vertices", change_id, description, params)
+
+
+@mcp.tool()
+def add_hatch(layer: str, boundary_handles: list[str], pattern: str, description: str, scale: float = 1.0,
+              angle: float = 0.0, change_id: str | None = None) -> dict:
+    """Create an associative hatch inside closed boundary objects (e.g. new wall outlines). Use the pattern,
+    scale and angle of the existing hatch you replace (query it first). The pattern must exist on the Mac."""
+    return _edit("hatch", change_id, description, {"layer": layer, "handles": boundary_handles,
+                                                   "pattern": pattern, "scale": scale, "angle": angle})
+
+
 def main() -> None:
     mcp.run()
 

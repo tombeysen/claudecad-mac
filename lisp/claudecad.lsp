@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.2")
+(setq cc:*version* "0.1.3")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -819,6 +819,66 @@
           (command "_.ZOOM" "_P")
           (cc:result-ents (cc:p p "change_id") (reverse copies)))))))
 
+;; params: handle, vertices ((x y) ...), bulges (optional), closed (optional T/nil; omitted = keep)
+;; Replaces the vertex list of an LWPOLYLINE (works on a copy if it is an original).
+(defun cc:op-set-vertices (p / ents e d head tail seen pts bul i data closed)
+  (setq ents (cc:prepare-handles (list (cons "handles" (list (cc:p p "handle")))
+                                       (assoc "change_id" p) (assoc "description" p))))
+  (cond
+    ((cc:failed-p ents) ents)
+    ((/= (cdr (assoc 0 (entget (car ents)))) "LWPOLYLINE") (cc:fail "set_vertices only works on LWPOLYLINE"))
+    ((< (length (cc:p p "vertices")) 2) (cc:fail "need at least 2 vertices"))
+    (T
+     (setq e (car ents) d (entget e) pts (cc:p p "vertices") bul (cc:p p "bulges") i 0)
+     ;; header = groups before the first vertex, tail = non-vertex groups after
+     (foreach g d
+       (cond ((= (car g) 10) (setq seen T))
+             ((member (car g) '(40 41 42 91)) (if (not seen) (setq head (cons g head))))
+             ((= (car g) 90) nil)
+             ((not seen) (setq head (cons g head)))
+             ((not (member (car g) '(-1 5 330))) (setq tail (cons g tail)))))
+     (setq head (vl-remove-if-cc '(lambda (g) (member (car g) '(-1 5 330 40 41 42 91))) (reverse head)))
+     (setq closed (if (assoc "closed" p) (if (cc:p p "closed") 1 0) (logand 1 (cdr (assoc 70 d)))))
+     (setq head (subst (cons 70 (logior (logand (cdr (assoc 70 d)) (~ 1)) closed)) (assoc 70 head) head))
+     (setq data (append head (list (cons 90 (length pts)))))
+     (foreach pt pts
+       (setq data (append data (list (cons 10 (cc:p2 pt))
+                                     (cons 42 (if (and bul (nth i bul)) (float (nth i bul)) 0.0)))))
+       (setq i (1+ i)))
+     (setq data (append (list (assoc -1 d)) data (reverse tail)))
+     (if (entmod data)
+       (progn (entupd e) (cc:result-ents (cc:p p "change_id") (list e)))
+       (cc:fail "AutoCAD refused the new vertex list (entmod failed)")))))
+
+(defun vl-remove-if-cc (fn lst / out)
+  (foreach x lst (if (not (apply fn (list x))) (setq out (cons x out))))
+  (reverse out))
+
+;; params: handles (closed boundary objects), pattern, scale, angle, layer
+;; Creates an associative hatch with the existing pattern definition.
+(defun cc:op-hatch (p / err ents last e)
+  (setq ents (cc:handles->ents (cc:p p "handles")))
+  (cond
+    ((setq err (cc:layer-err (cc:p p "layer"))) (cc:fail err))
+    ((cc:failed-p ents) ents)
+    (T
+     (cc:setv "HPNAME" (cc:p p "pattern"))
+     (if (/= (strcase (getvar "HPNAME")) (strcase (cc:p p "pattern")))
+       (cc:fail (strcat "Hatch pattern not available on this Mac: " (cc:p p "pattern")))
+       (progn
+         (cc:setv "HPSCALE" (float (if (cc:p p "scale") (cc:p p "scale") 1.0)))
+         (cc:setv "HPANG" (cc:d2r (if (cc:p p "angle") (cc:p p "angle") 0.0)))
+         (cc:setv "HPASSOC" 1)
+         (setq last (entlast))
+         (command "_.-HATCH" "_S" (cc:ss-of ents) "" "")
+         (while (> (getvar "CMDACTIVE") 0) (command ""))
+         (setq e (entlast))
+         (if (or (equal e last) (/= (cdr (assoc 0 (entget e))) "HATCH"))
+           (cc:fail "Hatch was not created (are the boundaries closed?)")
+           (progn
+             (cc:mark-new e (cc:p p "change_id") (cc:p p "layer") (cc:p p "description"))
+             (cc:result-ents (cc:p p "change_id") (list e)))))))))
+
 ;;; ------------------------------------------------------------------
 ;;; Review: list / accept / reject
 ;;; ------------------------------------------------------------------
@@ -949,7 +1009,9 @@
         (list "erase" 'cc:op-erase T)
         (list "set_layer" 'cc:op-set-layer T)
         (list "offset" 'cc:op-offset T)
-        (list "stretch" 'cc:op-stretch T)))
+        (list "stretch" 'cc:op-stretch T)
+        (list "set_vertices" 'cc:op-set-vertices T)
+        (list "hatch" 'cc:op-hatch T)))
 
 (defun cc:read-request (path / f line txt)
   (setq f (cc:open path "r") txt "")
@@ -974,7 +1036,7 @@
        (T
         (setq cc:*last-id* id)
         (setq saved (mapcar '(lambda (v) (cons v (getvar v)))
-                            '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE")))
+                            '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE" "HPNAME" "HPSCALE" "HPANG" "HPASSOC")))
         (setq clayer (getvar "CLAYER"))
         (defun *error* (m)
           (foreach s saved (cc:setv (car s) (cdr s)))
