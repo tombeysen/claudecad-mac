@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.10")
+(setq cc:*version* "0.1.11")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -1139,11 +1139,20 @@
   (foreach g groups (foreach b g (if (member b used) (setq hit T))))
   hit)
 
+;; GROUP objects that E belongs to (from its persistent reactors)
+(defun cc:groups-of (e / d in out o)
+  (foreach g (entget e)
+    (cond ((and (= (car g) 102) (= (cdr g) "{ACAD_REACTORS")) (setq in T))
+          ((= (car g) 102) (setq in nil))
+          ((and in (= (car g) 330) (setq o (entget (cdr g))) (= (cdr (assoc 0 o)) "GROUP"))
+           (setq out (cons (cdr g) out)))))
+  out)
+
 ;; params: fix (T = act, nil = report only), color (ACI for uncertain hatches), change_id
-(defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip fixed unsure r chg c lockd lay used)
+(defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip n-grp fixed unsure r chg c lockd lay used)
   (setq contours (cc:closed-contours)
         ss (ssget "_X" '((0 . "HATCH") (410 . "Model")))
-        i 0 n-ok 0 n-skip 0
+        i 0 n-ok 0 n-skip 0 n-grp 0
         chg (if (cc:p p "change_id") (cc:p p "change_id") "hatch-assoc")
         c (if (cc:p p "color") (fix (cc:p p "color")) 30))
   (if ss
@@ -1151,8 +1160,11 @@
       (setq e (ssname ss i) i (1+ i))
       (setq lay (cdr (assoc 8 (entget e))))
       (setq lockd (= 4 (logand 4 (cdr (assoc 70 (tblsearch "LAYER" lay))))))
-      (setq plan (cc:hatch-plan e contours))
+      (setq plan (if (and (not (cc:p p "groups")) (cc:groups-of e))
+                   (list "grouped" nil nil)
+                   (cc:hatch-plan e contours)))
       (cond
+        ((= (car plan) "grouped") (setq n-grp (1+ n-grp)))
         ((= (car plan) "ok") (setq n-ok (1+ n-ok)))
         ((= (car plan) "skip") (setq n-skip (1+ n-skip)))
         ((and lockd (cc:p p "fix"))
@@ -1191,6 +1203,7 @@
     (list (cons "fix_applied" (cc:jbool (cc:p p "fix")))
           (cons "associative_ok" (cc:jnum n-ok))
           (cons "skipped_pending" (cc:jnum n-skip))
+          (cons "skipped_in_group" (cc:jnum n-grp))
           (cons "remade" (cc:jnum (length fixed)))
           (cons "uncertain" (cc:jnum (length unsure)))
           (cons "remade_list"
