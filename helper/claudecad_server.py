@@ -136,7 +136,7 @@ def _trigger() -> tuple[str | None, str | None]:
 def _trigger_mode() -> str:
     try:
         m = (QUEUE.parent / "trigger_mode").read_text(encoding="utf-8").strip().lower()
-        if m in ("keystroke", "background", "manual"):
+        if m in ("keystroke", "background", "manual", "external"):
             return m
     except OSError:
         pass
@@ -195,6 +195,9 @@ def _restore_focus(prev: str | None) -> None:
             pass
 
 
+_pending: dict[str, float] = {}
+
+
 def call(op: str, params: dict | None = None, timeout: float = 30.0) -> dict:
     """Queue one request, trigger AutoCAD, wait for the result."""
     with _lock:
@@ -209,6 +212,12 @@ def call(op: str, params: dict | None = None, timeout: float = 30.0) -> dict:
 
         prev, trig_err = (None, None)
         mode = _trigger_mode()
+        if mode == "external":
+            # Claude triggers AutoCAD itself (background typing via computer use), then calls wait_result
+            _pending[rid] = time.time()
+            return {"ok": True, "queued": rid,
+                    "next": "Type CLAUDERUN + Return into AutoCAD's command line in the background "
+                            "(computer_app_type target=focused, then computer_app_key return), then call wait_result with this id."}
         if mode == "keystroke":
             prev, trig_err = _trigger()
         elif mode == "background":
@@ -470,6 +479,26 @@ def hatch_audit(fix: bool = False, color: int = 30, change_id: str = "hatch-asso
     '<change_id>-check') so the user can pick their contours. Can take a minute on big drawings."""
     return call("hatch_audit", {"fix": fix, "color": color, "change_id": change_id,
                                 "description": "Hatch associativity check"}, timeout=300)
+
+
+@mcp.tool()
+def wait_result(request_id: str, timeout: float = 120.0) -> dict:
+    """Only in 'external' trigger mode: wait for AutoCAD's answer to a queued request
+    (after CLAUDERUN was typed into AutoCAD in the background)."""
+    done = QUEUE / f"done-{request_id}"
+    result = QUEUE / f"result-{request_id}.json"
+    deadline = time.time() + min(max(timeout, 1.0), 600.0)
+    while time.time() < deadline:
+        if done.exists():
+            data = json.loads(result.read_text(encoding="utf-8", errors="replace"))
+            for f in (done, result):
+                f.unlink(missing_ok=True)
+            (QUEUE / "request.lsp").unlink(missing_ok=True)
+            _pending.pop(request_id, None)
+            return data
+        time.sleep(0.15)
+    return {"ok": False, "error": "timeout", "hint": "No answer yet. If CLAUDERUN showed 'Unknown command', "
+            "claudecad.lsp is not loaded; if 'nothing queued', the request was replaced. You can call wait_result again."}
 
 
 def main() -> None:
