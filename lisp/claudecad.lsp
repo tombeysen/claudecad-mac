@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.9")
+(setq cc:*version* "0.1.10")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -195,11 +195,15 @@
     (setq e (entnext e)))
   (reverse out))
 
-(defun cc:copy-inplace (e / last)
+(defun cc:copy-inplace (e / last made)
   (setq last (entlast))
   (command "_.COPY" e "" "_non" '(0.0 0.0 0.0) "_non" '(0.0 0.0 0.0))
   (while (> (getvar "CMDACTIVE") 0) (command ""))
-  (if (not (equal last (entlast))) (entlast)))
+  (setq made (cc:ents-after last))
+  ;; exactly one new object of the same type, otherwise undo the copy
+  (if (and (= (length made) 1) (= (cdr (assoc 0 (entget (car made)))) (cdr (assoc 0 (entget e)))))
+    (car made)
+    (progn (foreach x made (entdel x)) nil)))
 
 (defun cc:mark-new (e chg target desc)
   (if (not (cc:entset e 8 cc:*review*))
@@ -1375,7 +1379,7 @@
        (T
         (setq cc:*last-id* id)
         (setq saved (mapcar '(lambda (v) (cons v (getvar v)))
-                            '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE" "HPNAME" "HPSCALE" "HPANG" "HPASSOC" "HPSEPARATE")))
+                            '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE" "HPNAME" "HPSCALE" "HPANG" "HPASSOC" "HPSEPARATE" "PICKSTYLE")))
         (setq clayer (getvar "CLAYER") edit (caddr entry))
         (defun *error* (m)
           (while (> (getvar "CMDACTIVE") 0) (command))
@@ -1390,6 +1394,8 @@
         (cc:setv "OSMODE" 0)
         (cc:setv "CMDECHO" 0)
         (cc:setv "COPYMODE" 1)
+        ;; never let a pick select a whole GROUP (copies and hatches would pull in the group)
+        (cc:setv "PICKSTYLE" 0)
         (setq edit (caddr entry))
         (if edit (progn (command "_.UNDO" "_Begin") (cc:setup)))
         (setq r (if entry
