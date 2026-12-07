@@ -1398,8 +1398,16 @@
 ;;; Dispatcher
 ;;; ------------------------------------------------------------------
 
+;; reload this file from ~/ClaudeCAD/lisp (so updates need no APPLOAD)
+(defun cc:op-reload (p / f)
+  (setq f (strcat (cc:home) "/ClaudeCAD/lisp/claudecad.lsp"))
+  (if (findfile f)
+    (progn (load f) (cc:jobj (list (cons "version" (cc:jstr cc:*version*)))))
+    (cc:fail (strcat "not found: " f))))
+
 (setq cc:*ops*
   (list (list "ping" 'cc:op-ping nil)
+        (list "reload" 'cc:op-reload nil)
         (list "drawing_info" 'cc:op-drawing-info nil)
         (list "query" 'cc:op-query nil)
         (list "selection" 'cc:op-selection nil)
