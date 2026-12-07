@@ -1,0 +1,1004 @@
+;;; claudecad.lsp -- bridge between Claude and AutoCAD for Mac
+;;; Uses core AutoLISP only (no vla-/vlax-/vlr-, which do not exist on Mac).
+;;;
+;;; Commands defined:
+;;;   CCRUN / CC     process the request Claude queued
+;;;   CCLIST         list pending Claude changes
+;;;   CCACCEPT       pick an object, accept its whole change
+;;;   CCACCEPTALL    accept every pending change
+;;;   CCREJECT       pick an object, reject its whole change
+;;;   CCREJECTALL    reject every pending change
+;;;
+;;; Review model: Claude's new/modified geometry sits on _CLAUDE_REVIEW with
+;;; xdata (role "new", change id, target layer, description). Originals that
+;;; Claude modified or erased are kept as "ghost" copies on the locked layer
+;;; _CLAUDE_ORIGINAL. Accept: new -> target layer, ghosts deleted.
+;;; Reject: new deleted, ghosts restored to their original layer.
+
+(setq cc:*version* "0.1.0")
+(setq cc:*app* "CLAUDECAD")
+(setq cc:*review* "_CLAUDE_REVIEW")
+(setq cc:*orig* "_CLAUDE_ORIGINAL")
+(if (not (boundp 'cc:*last-id*)) (setq cc:*last-id* nil))
+
+;;; ------------------------------------------------------------------
+;;; Basics
+;;; ------------------------------------------------------------------
+
+(defun cc:home (/ h)
+  (setq h (getenv "HOME"))
+  (if (or (not h) (= h ""))
+    (setq h (strcat "/Users/" (getvar "LOGINNAME"))))
+  h)
+
+(defun cc:dir () (strcat (cc:home) "/ClaudeCAD/queue/"))
+
+;; (cc:try 'fn args) -> (T result) or (nil "error message")
+(defun cc:try (fn args / r)
+  (if vl-catch-all-apply
+    (progn
+      (setq r (vl-catch-all-apply fn args))
+      (if (vl-catch-all-error-p r)
+        (list nil (vl-catch-all-error-message r))
+        (list T r)))
+    (list T (apply fn args))))
+
+;; open a file as UTF-8 where supported, else default encoding
+(defun cc:open (path mode / r)
+  (setq r (cc:try 'open (list path mode "utf8")))
+  (if (and (car r) (cadr r)) (cadr r) (open path mode)))
+
+(defun cc:p (params key) (cdr (assoc key params)))
+
+(defun cc:fail (msg) (list 'ERR msg))
+(defun cc:failed-p (r) (and (listp r) (= (car r) 'ERR)))
+
+(defun cc:p3 (pt)
+  (list (float (car pt)) (float (cadr pt))
+        (if (caddr pt) (float (caddr pt)) 0.0)))
+
+(defun cc:p2 (pt) (list (float (car pt)) (float (cadr pt))))
+
+(defun cc:d2r (d) (* pi (/ (float d) 180.0)))
+(defun cc:r2d (r) (* 180.0 (/ r pi)))
+
+(defun cc:trunc (s n)
+  (cond ((not s) "")
+        ((> (strlen s) n) (substr s 1 n))
+        (T s)))
+
+;;; ------------------------------------------------------------------
+;;; JSON writing
+;;; ------------------------------------------------------------------
+
+(defun cc:jstr (s / i n c out)
+  (if (not s)
+    "null"
+    (progn
+      (setq out "" i 1 n (strlen s))
+      (while (<= i n)
+        (setq c (substr s i 1))
+        (setq out
+          (strcat out
+            (cond ((= c "\"") "\\\"")
+                  ((= c "\\") "\\\\")
+                  ((= c "\n") "\\n")
+                  ((= c "\r") "\\r")
+                  ((= c "\t") "\\t")
+                  ((< (ascii c) 32) " ")
+                  (T c))))
+        (setq i (1+ i)))
+      (strcat "\"" out "\""))))
+
+(defun cc:jnum (x / s)
+  (cond
+    ((not x) "null")
+    ((= (type x) 'INT) (itoa x))
+    (T
+      (setq s (rtos x 2 6))
+      ;; strip trailing zeros
+      (if (wcmatch s "*.*")
+        (progn
+          (while (= (substr s (strlen s) 1) "0")
+            (setq s (substr s 1 (1- (strlen s)))))
+          (if (= (substr s (strlen s) 1) ".")
+            (setq s (substr s 1 (1- (strlen s)))))))
+      ;; JSON needs a leading zero (DIMZIN may suppress it)
+      (cond ((= (substr s 1 1) ".") (setq s (strcat "0" s)))
+            ((= (substr s 1 2) "-.") (setq s (strcat "-0" (substr s 2)))))
+      (if (or (= s "") (= s "-") (= s "-0")) "0" s))))
+
+(defun cc:jbool (b) (if b "true" "false"))
+
+(defun cc:jpt (p)
+  (if p (strcat "[" (cc:jnum (car p)) "," (cc:jnum (cadr p)) "]") "null"))
+
+(defun cc:join (lst sep / out first)
+  (setq out "" first T)
+  (foreach s lst
+    (setq out (if first s (strcat out sep s)) first nil))
+  out)
+
+(defun cc:jarr (lst) (strcat "[" (cc:join lst ",") "]"))
+
+;; pairs: list of (key . json-string); pairs with nil value are skipped
+(defun cc:jobj (pairs / parts)
+  (foreach pr pairs
+    (if (cdr pr)
+      (setq parts (cons (strcat (cc:jstr (car pr)) ":" (cdr pr)) parts))))
+  (strcat "{" (cc:join (reverse parts) ",") "}"))
+
+;;; ------------------------------------------------------------------
+;;; Layers, xdata, entity helpers
+;;; ------------------------------------------------------------------
+
+(defun cc:ensure-layer (name color)
+  (if (not (tblsearch "LAYER" name))
+    (entmake (list '(0 . "LAYER") '(100 . "AcDbSymbolTableRecord")
+                   '(100 . "AcDbLayerTableRecord") (cons 2 name) '(70 . 0)
+                   (cons 62 color) '(6 . "Continuous") '(290 . 0)))))
+
+(defun cc:set-lock (name on / e d f)
+  (if (setq e (tblobjname "LAYER" name))
+    (progn
+      (setq d (entget e) f (cdr (assoc 70 d)))
+      (setq f (if on (logior f 4) (logand f (~ 4))))
+      (entmod (subst (cons 70 f) (assoc 70 d) d)))))
+
+(defun cc:setup ()
+  (if (not (tblsearch "APPID" cc:*app*)) (regapp cc:*app*))
+  (cc:ensure-layer cc:*review* 6)
+  (cc:ensure-layer cc:*orig* 8))
+
+(defun cc:entset (e code val / d old)
+  (setq d (entget e))
+  (if (setq old (assoc code d))
+    (setq d (subst (cons code val) old d))
+    (setq d (append d (list (cons code val)))))
+  (entmod d)
+  (entupd e))
+
+;; xdata: (role change-id target-layer description)
+(defun cc:xd-set (e role chg target desc)
+  (entmod
+    (append (entget e)
+      (list (list -3 (list cc:*app*
+                           (cons 1000 role)
+                           (cons 1000 chg)
+                           (cons 1000 (if target target ""))
+                           (cons 1000 (cc:trunc desc 250))))))))
+
+(defun cc:xd-get (e / x)
+  (setq x (cdr (assoc -3 (entget e (list cc:*app*)))))
+  (if x (mapcar 'cdr (cdr (car x)))))
+
+(defun cc:xd-clear (e)
+  (entmod (append (entget e) (list (list -3 (list cc:*app*))))))
+
+(defun cc:layer-err (lay)
+  (cond ((or (not lay) (= lay "")) "layer is required")
+        ((not (tblsearch "LAYER" lay)) (strcat "Layer does not exist: " lay))
+        ((member (strcase lay) (list cc:*review* cc:*orig*))
+         "Use the real target layer, not a review layer")
+        (T nil)))
+
+;; top-level entities created after ename LAST (or all if LAST is nil)
+(defun cc:ents-after (last / e out)
+  (setq e (if last (entnext last) (entnext)))
+  (while e
+    (if (not (member (cdr (assoc 0 (entget e))) '("ATTRIB" "SEQEND" "VERTEX")))
+      (setq out (cons e out)))
+    (setq e (entnext e)))
+  (reverse out))
+
+(defun cc:copy-inplace (e / last)
+  (setq last (entlast))
+  (command "_.COPY" e "" "_non" '(0.0 0.0 0.0) "_non" '(0.0 0.0 0.0))
+  (while (> (getvar "CMDACTIVE") 0) (command ""))
+  (if (not (equal last (entlast))) (entlast)))
+
+(defun cc:mark-new (e chg target desc)
+  (cc:entset e 8 cc:*review*)
+  (cc:xd-set e "new" chg target desc)
+  e)
+
+;; Before Claude modifies an existing object: keep a ghost copy of the
+;; original and move the object itself to the review layer.
+;; Returns the entity, or an ERR list.
+(defun cc:prepare-modify (e chg desc / xd lay g)
+  (setq xd (cc:xd-get e))
+  (cond
+    ((and xd (= (car xd) "new")) e)
+    ((and xd (= (car xd) "ghost"))
+     (cc:fail "That object is a kept original (ghost); accept or reject its change first"))
+    (T
+     (setq lay (cdr (assoc 8 (entget e))))
+     (cc:set-lock cc:*orig* nil)
+     (setq g (cc:copy-inplace e))
+     (if (not g)
+       (cc:fail (strcat "Could not copy original on layer " lay " (is it locked?)"))
+       (progn
+         (cc:entset g 8 cc:*orig*)
+         (cc:xd-set g "ghost" chg lay desc)
+         (cc:mark-new e chg lay desc)
+         e)))))
+
+(defun cc:handles->ents (hs / e out bad)
+  (foreach h hs
+    (setq e (handent h))
+    (if (and e (entget e)) (setq out (cons e out)) (setq bad (cons h bad))))
+  (if bad
+    (cc:fail (strcat "Unknown or deleted handles: " (cc:join (reverse bad) ", ")))
+    (reverse out)))
+
+(defun cc:result-ents (chg ents / hs)
+  (foreach e ents (setq hs (cons (cc:jstr (cdr (assoc 5 (entget e)))) hs)))
+  (cc:jobj (list (cons "change_id" (cc:jstr chg))
+                 (cons "handles" (cc:jarr (reverse hs)))
+                 (cons "note" (cc:jstr "Placed on _CLAUDE_REVIEW; accept with CCACCEPT/CCACCEPTALL")))))
+
+;;; ------------------------------------------------------------------
+;;; Reading the drawing
+;;; ------------------------------------------------------------------
+
+(defun cc:units-name (u)
+  (cond ((= u 0) "unitless") ((= u 1) "inches") ((= u 2) "feet")
+        ((= u 4) "millimeters") ((= u 5) "centimeters") ((= u 6) "meters")
+        (T (itoa u))))
+
+;; Real name of a (possibly dynamic, anonymous *U) block reference
+(defun cc:eff-name (d / n blk rec xd h e)
+  (setq n (cdr (assoc 2 d)))
+  (if (and n (wcmatch n "`*U*") (setq blk (tblobjname "BLOCK" n)))
+    (progn
+      (setq rec (cdr (assoc 330 (entget blk))))
+      (setq xd (if rec (cdr (assoc -3 (entget rec '("AcDbBlockRepBTag"))))))
+      (if (and xd
+               (setq h (cdr (assoc 1005 (cdr (car xd)))))
+               (setq e (handent h)))
+        (cdr (assoc 2 (entget e)))
+        n))
+    n))
+
+(defun cc:color (d / c)
+  (setq c (cdr (assoc 62 d)))
+  (cond ((not c) "\"bylayer\"") ((= c 256) "\"bylayer\"") ((= c 0) "\"byblock\"")
+        (T (itoa c))))
+
+(defun cc:attribs (e / a d out)
+  (setq a (entnext e))
+  (while (and a (= (cdr (assoc 0 (setq d (entget a)))) "ATTRIB"))
+    (setq out (cons (cons (cdr (assoc 2 d)) (cc:jstr (cdr (assoc 1 d)))) out))
+    (setq a (entnext a)))
+  (cc:jobj (reverse out)))
+
+(defun cc:mtext-string (d / s)
+  (setq s "")
+  (foreach g d (if (= (car g) 3) (setq s (strcat s (cdr g)))))
+  (strcat s (cdr (assoc 1 d))))
+
+(defun cc:lwverts (d / out pt)
+  (foreach g d
+    (cond ((= (car g) 10)
+           (if pt (setq out (cons (list pt 0.0) out)))
+           (setq pt (cdr g)))
+          ((and (= (car g) 42) pt)
+           (setq out (cons (list pt (cdr g)) out) pt nil))))
+  (if pt (setq out (cons (list pt 0.0) out)))
+  (reverse out))
+
+(defun cc:ent-json (e / d typ base extra xd v)
+  (setq d (entget e) typ (cdr (assoc 0 d)))
+  (setq base (list (cons "handle" (cc:jstr (cdr (assoc 5 d))))
+                   (cons "type" (cc:jstr typ))
+                   (cons "layer" (cc:jstr (cdr (assoc 8 d))))
+                   (cons "color" (cc:color d))
+                   (cons "linetype" (if (assoc 6 d) (cc:jstr (cdr (assoc 6 d)))))))
+  (setq extra
+    (cond
+      ((= typ "LINE")
+       (list (cons "start" (cc:jpt (cdr (assoc 10 d))))
+             (cons "end" (cc:jpt (cdr (assoc 11 d))))
+             (cons "length" (cc:jnum (distance (cc:p2 (cdr (assoc 10 d))) (cc:p2 (cdr (assoc 11 d))))))))
+      ((= typ "LWPOLYLINE")
+       (setq v (cc:lwverts d))
+       (list (cons "closed" (cc:jbool (= 1 (logand 1 (cdr (assoc 70 d))))))
+             (cons "vertices" (cc:jarr (mapcar '(lambda (x) (cc:jpt (car x))) v)))
+             (cons "bulges" (if (cc:any-bulge v)
+                              (cc:jarr (mapcar '(lambda (x) (cc:jnum (cadr x))) v))))
+             (cons "width" (if (and (assoc 43 d) (/= 0.0 (cdr (assoc 43 d)))) (cc:jnum (cdr (assoc 43 d)))))))
+      ((= typ "CIRCLE")
+       (list (cons "center" (cc:jpt (cdr (assoc 10 d))))
+             (cons "radius" (cc:jnum (cdr (assoc 40 d))))))
+      ((= typ "ARC")
+       (list (cons "center" (cc:jpt (cdr (assoc 10 d))))
+             (cons "radius" (cc:jnum (cdr (assoc 40 d))))
+             (cons "start_angle" (cc:jnum (cc:r2d (cdr (assoc 50 d)))))
+             (cons "end_angle" (cc:jnum (cc:r2d (cdr (assoc 51 d)))))))
+      ((= typ "INSERT")
+       (list (cons "block" (cc:jstr (cc:eff-name d)))
+             (cons "insertion" (cc:jpt (cdr (assoc 10 d))))
+             (cons "scale" (cc:jarr (list (cc:jnum (cdr (assoc 41 d))) (cc:jnum (cdr (assoc 42 d))))))
+             (cons "rotation" (cc:jnum (cc:r2d (cdr (assoc 50 d)))))
+             (cons "attributes" (if (= 1 (cdr (assoc 66 d))) (cc:attribs e)))))
+      ((= typ "TEXT")
+       (list (cons "text" (cc:jstr (cdr (assoc 1 d))))
+             (cons "position" (cc:jpt (cdr (assoc 10 d))))
+             (cons "height" (cc:jnum (cdr (assoc 40 d))))
+             (cons "style" (cc:jstr (cdr (assoc 7 d))))
+             (cons "rotation" (cc:jnum (cc:r2d (cdr (assoc 50 d)))))))
+      ((= typ "MTEXT")
+       (list (cons "text" (cc:jstr (cc:mtext-string d)))
+             (cons "position" (cc:jpt (cdr (assoc 10 d))))
+             (cons "height" (cc:jnum (cdr (assoc 40 d))))
+             (cons "width" (cc:jnum (cdr (assoc 41 d))))
+             (cons "style" (cc:jstr (cdr (assoc 7 d))))))
+      ((= typ "DIMENSION")
+       (list (cons "dimstyle" (cc:jstr (cdr (assoc 3 d))))
+             (cons "measurement" (cc:jnum (cdr (assoc 42 d))))
+             (cons "text_override" (if (/= "" (cdr (assoc 1 d))) (cc:jstr (cdr (assoc 1 d)))))
+             (cons "p1" (cc:jpt (cdr (assoc 13 d))))
+             (cons "p2" (cc:jpt (cdr (assoc 14 d))))
+             (cons "dimline" (cc:jpt (cdr (assoc 10 d))))
+             (cons "text_position" (cc:jpt (cdr (assoc 11 d))))))
+      ((= typ "HATCH")
+       (list (cons "pattern" (cc:jstr (cdr (assoc 2 d))))
+             (cons "pattern_scale" (if (assoc 41 d) (cc:jnum (cdr (assoc 41 d)))))
+             (cons "pattern_angle" (if (assoc 52 d) (cc:jnum (cc:r2d (cdr (assoc 52 d))))))
+             (cons "solid" (cc:jbool (= 1 (cdr (assoc 70 d)))))))
+      (T nil)))
+  (setq xd (cc:xd-get e))
+  (if xd
+    (setq extra (append extra
+      (list (cons "claude" (cc:jobj (list (cons "role" (cc:jstr (car xd)))
+                                          (cons "change_id" (cc:jstr (cadr xd)))
+                                          (cons "target_layer" (cc:jstr (caddr xd))))))))))
+  (cc:jobj (append base extra)))
+
+;; true if any vertex has a non-zero bulge (plain AutoLISP, no vl-some)
+(defun cc:any-bulge (v / r)
+  (foreach x v (if (/= 0.0 (cadr x)) (setq r T)))
+  r)
+
+;; representative points for the window test
+(defun cc:ent-pts (d / typ c r out)
+  (setq typ (cdr (assoc 0 d)))
+  (cond
+    ((member typ '("CIRCLE" "ARC"))
+     (setq c (cdr (assoc 10 d)) r (cdr (assoc 40 d)))
+     (list c (list (+ (car c) r) (cadr c)) (list (- (car c) r) (cadr c))
+           (list (car c) (+ (cadr c) r)) (list (car c) (- (cadr c) r))))
+    (T
+     (foreach g d
+       (if (and (member (car g) '(10 11 13 14)) (listp (cdr g)))
+         (setq out (cons (cdr g) out))))
+     out)))
+
+(defun cc:in-window (d win / x1 y1 x2 y2 hit)
+  (setq x1 (min (nth 0 win) (nth 2 win)) x2 (max (nth 0 win) (nth 2 win))
+        y1 (min (nth 1 win) (nth 3 win)) y2 (max (nth 1 win) (nth 3 win)))
+  (foreach p (cc:ent-pts d)
+    (if (and (>= (car p) x1) (<= (car p) x2) (>= (cadr p) y1) (<= (cadr p) y2))
+      (setq hit T)))
+  hit)
+
+(defun cc:op-ping (p)
+  (cc:jobj (list (cons "version" (cc:jstr cc:*version*))
+                 (cons "drawing" (cc:jstr (getvar "DWGNAME")))
+                 (cons "folder" (cc:jstr (getvar "DWGPREFIX")))
+                 (cons "units" (cc:jstr (cc:units-name (getvar "INSUNITS"))))
+                 (cons "catch_all" (cc:jbool vl-catch-all-apply)))))
+
+(defun cc:op-drawing-info (p / r out d e ss i lays types blocks n name key pr pending)
+  ;; layers
+  (setq r (tblnext "LAYER" T))
+  (while r
+    (setq e (entget (tblobjname "LAYER" (cdr (assoc 2 r)))))
+    (setq lays (cons
+      (cc:jobj (list (cons "name" (cc:jstr (cdr (assoc 2 r))))
+                     (cons "color" (itoa (abs (cdr (assoc 62 r)))))
+                     (cons "on" (cc:jbool (>= (cdr (assoc 62 r)) 0)))
+                     (cons "frozen" (cc:jbool (= 1 (logand 1 (cdr (assoc 70 r))))))
+                     (cons "locked" (cc:jbool (= 4 (logand 4 (cdr (assoc 70 r))))))
+                     (cons "linetype" (cc:jstr (cdr (assoc 6 r))))
+                     (cons "lineweight" (if (assoc 370 e) (itoa (cdr (assoc 370 e)))))
+                     (cons "plot" (cc:jbool (/= 0 (if (assoc 290 e) (cdr (assoc 290 e)) 1))))))
+      lays))
+    (setq r (tblnext "LAYER")))
+  ;; counts per layer / type / block (one pass)
+  (setq ss (ssget "_X") i 0)
+  (if ss
+    (while (< i (sslength ss))
+      (setq d (entget (ssname ss i)))
+      (setq key (cdr (assoc 8 d)))
+      (setq types (cc:tally (cdr (assoc 0 d)) types))
+      (setq out (cc:tally key out))
+      (if (= (cdr (assoc 0 d)) "INSERT")
+        (setq blocks (cc:tally (cc:eff-name d) blocks)))
+      (if (assoc -3 (entget (ssname ss i) (list cc:*app*))) (setq pending T))
+      (setq i (1+ i))))
+  ;; block definitions
+  (setq r (tblnext "BLOCK" T) n nil)
+  (while r
+    (setq name (cdr (assoc 2 r)))
+    (if (not (wcmatch name "`**"))
+      (setq n (cons
+        (cc:jobj (list (cons "name" (cc:jstr name))
+                       (cons "xref" (cc:jbool (= 4 (logand 4 (cdr (assoc 70 r))))))
+                       (cons "attributes" (cc:jarr (mapcar 'cc:jstr (cc:attdef-tags (cdr (assoc -2 r))))))
+                       (cons "references" (itoa (if (setq pr (assoc name blocks)) (cdr pr) 0)))))
+        n)))
+    (setq r (tblnext "BLOCK")))
+  (cc:jobj
+    (list
+      (cons "drawing" (cc:jstr (getvar "DWGNAME")))
+      (cons "units" (cc:jstr (cc:units-name (getvar "INSUNITS"))))
+      (cons "current_space" (cc:jstr (getvar "CTAB")))
+      (cons "current_layer" (cc:jstr (getvar "CLAYER")))
+      (cons "current_dimstyle" (cc:jstr (getvar "DIMSTYLE")))
+      (cons "current_textstyle" (cc:jstr (getvar "TEXTSTYLE")))
+      (cons "ltscale" (cc:jnum (getvar "LTSCALE")))
+      (cons "dimscale" (cc:jnum (getvar "DIMSCALE")))
+      (cons "extents" (cc:jarr (list (cc:jpt (getvar "EXTMIN")) (cc:jpt (getvar "EXTMAX")))))
+      (cons "layers" (cc:jarr (reverse lays)))
+      (cons "entities_per_layer" (cc:jobj (mapcar '(lambda (x) (cons (car x) (itoa (cdr x)))) out)))
+      (cons "entities_per_type" (cc:jobj (mapcar '(lambda (x) (cons (car x) (itoa (cdr x)))) types)))
+      (cons "blocks" (cc:jarr (reverse n)))
+      (cons "dimstyles" (cc:jarr (cc:dimstyles)))
+      (cons "textstyles" (cc:jarr (cc:textstyles)))
+      (cons "linetypes" (cc:jarr (cc:tblnames "LTYPE")))
+      (cons "pending_claude_changes" (cc:jbool pending)))))
+
+(defun cc:tally (key lst / pr)
+  (if (setq pr (assoc key lst))
+    (subst (cons key (1+ (cdr pr))) pr lst)
+    (cons (cons key 1) lst)))
+
+(defun cc:attdef-tags (e / d out)
+  (while e
+    (setq d (entget e))
+    (if (= (cdr (assoc 0 d)) "ATTDEF") (setq out (cons (cdr (assoc 2 d)) out)))
+    (setq e (entnext e)))
+  (reverse out))
+
+(defun cc:tblnames (tbl / r out)
+  (setq r (tblnext tbl T))
+  (while r (setq out (cons (cc:jstr (cdr (assoc 2 r))) out) r (tblnext tbl)))
+  (reverse out))
+
+(defun cc:dimstyles (/ r out)
+  (setq r (tblnext "DIMSTYLE" T))
+  (while r
+    (setq out (cons
+      (cc:jobj (list (cons "name" (cc:jstr (cdr (assoc 2 r))))
+                     (cons "dimscale" (if (assoc 40 r) (cc:jnum (cdr (assoc 40 r)))))
+                     (cons "text_height" (if (assoc 140 r) (cc:jnum (cdr (assoc 140 r)))))
+                     (cons "arrow_size" (if (assoc 41 r) (cc:jnum (cdr (assoc 41 r)))))
+                     (cons "linear_factor" (if (assoc 144 r) (cc:jnum (cdr (assoc 144 r)))))
+                     (cons "decimals" (if (assoc 271 r) (itoa (cdr (assoc 271 r)))))))
+      out))
+    (setq r (tblnext "DIMSTYLE")))
+  (reverse out))
+
+(defun cc:textstyles (/ r out)
+  (setq r (tblnext "STYLE" T))
+  (while r
+    (if (/= 1 (logand 1 (cdr (assoc 70 r))))
+      (setq out (cons
+        (cc:jobj (list (cons "name" (cc:jstr (cdr (assoc 2 r))))
+                       (cons "height" (cc:jnum (cdr (assoc 40 r))))
+                       (cons "font" (cc:jstr (cdr (assoc 3 r))))))
+        out)))
+    (setq r (tblnext "STYLE")))
+  (reverse out))
+
+;; params: types, layer, block, window (x1 y1 x2 y2), handles, space, limit, offset
+(defun cc:op-query (p / flt ss i e d lst win blk lim off total out hs)
+  (setq lim (if (cc:p p "limit") (fix (cc:p p "limit")) 300)
+        off (if (cc:p p "offset") (fix (cc:p p "offset")) 0)
+        win (cc:p p "window")
+        blk (cc:p p "block"))
+  (if (setq hs (cc:p p "handles"))
+    (progn
+      (setq lst (cc:handles->ents hs)))
+    (progn
+      (if (cc:p p "types") (setq flt (cons (cons 0 (strcase (cc:p p "types"))) flt)))
+      (if blk (setq flt (cons '(0 . "INSERT") flt)))
+      (if (cc:p p "layer") (setq flt (cons (cons 8 (cc:p p "layer")) flt)))
+      (if (/= (cc:p p "space") "any")
+        (setq flt (cons (cons 410 (if (cc:p p "space") (cc:p p "space") "Model")) flt)))
+      (setq ss (if flt (ssget "_X" flt) (ssget "_X")) i 0)
+      (if ss
+        (while (< i (sslength ss))
+          (setq e (ssname ss i) d (entget e))
+          (if (and (or (not win) (cc:in-window d win))
+                   (or (not blk) (wcmatch (strcase (cc:eff-name d)) (strcase blk))))
+            (setq lst (cons e lst)))
+          (setq i (1+ i))))
+      (setq lst (reverse lst))))
+  (if (cc:failed-p lst)
+    lst
+    (cc:query-result lst off lim)))
+
+(defun cc:query-result (lst off lim / total i out)
+  (setq total (length lst) i 0)
+  (foreach e lst
+    (if (and (>= i off) (< i (+ off lim)))
+      (setq out (cons (cc:ent-json e) out)))
+    (setq i (1+ i)))
+  (cc:jobj (list (cons "total" (itoa total))
+                 (cons "returned" (itoa (length out)))
+                 (cons "truncated" (cc:jbool (> total (+ off lim))))
+                 (cons "entities" (cc:jarr (reverse out))))))
+
+;; params: prompt (bool), message
+(defun cc:op-selection (p / ss i out lim)
+  (setq ss (ssget "_I"))
+  (if (and (not ss) (cc:p p "prompt"))
+    (progn
+      (princ (strcat "\nClaude: " (if (cc:p p "message") (cc:p p "message") "select objects") ": "))
+      (setq ss (ssget))))
+  (setq i 0 lim 300)
+  (if ss
+    (while (and (< i (sslength ss)) (< i lim))
+      (setq out (cons (cc:ent-json (ssname ss i)) out) i (1+ i))))
+  (cc:jobj (list (cons "count" (itoa (if ss (sslength ss) 0)))
+                 (cons "entities" (cc:jarr (reverse out))))))
+
+;;; ------------------------------------------------------------------
+;;; Creating geometry
+;;; ------------------------------------------------------------------
+
+;; entmake on the review layer, then tag. Returns entity or ERR.
+(defun cc:make (data p / e)
+  ;; layer right after the type code (order matters for LWPOLYLINE/MTEXT)
+  (if (entmake (cons (car data) (cons (cons 8 cc:*review*) (cdr data))))
+    (progn
+      (setq e (entlast))
+      (cc:xd-set e "new" (cc:p p "change_id") (cc:p p "layer") (cc:p p "description"))
+      e)
+    (cc:fail "AutoCAD refused to create the object (entmake failed)")))
+
+(defun cc:create (p data / err e)
+  (cond
+    ((setq err (cc:layer-err (cc:p p "layer"))) (cc:fail err))
+    ((cc:failed-p (setq e (cc:make data p))) e)
+    (T (cc:result-ents (cc:p p "change_id") (list e)))))
+
+(defun cc:op-line (p)
+  (cc:create p (list '(0 . "LINE")
+                     (cons 10 (cc:p3 (cc:p p "start")))
+                     (cons 11 (cc:p3 (cc:p p "end"))))))
+
+(defun cc:op-polyline (p / pts bul data i)
+  (setq pts (cc:p p "points") bul (cc:p p "bulges") i 0)
+  (if (< (length pts) 2)
+    (cc:fail "polyline needs at least 2 points")
+    (progn
+      (setq data (list '(0 . "LWPOLYLINE") '(100 . "AcDbEntity") '(100 . "AcDbPolyline")
+                       (cons 90 (length pts))
+                       (cons 70 (if (cc:p p "closed") 1 0))))
+      (if (cc:p p "width") (setq data (append data (list (cons 43 (float (cc:p p "width")))))))
+      (foreach pt pts
+        (setq data (append data (list (cons 10 (cc:p2 pt))
+                                      (cons 42 (if (and bul (nth i bul)) (float (nth i bul)) 0.0)))))
+        (setq i (1+ i)))
+      (cc:create p data))))
+
+(defun cc:op-circle (p)
+  (cc:create p (list '(0 . "CIRCLE")
+                     (cons 10 (cc:p3 (cc:p p "center")))
+                     (cons 40 (float (cc:p p "radius"))))))
+
+(defun cc:op-arc (p)
+  (cc:create p (list '(0 . "ARC")
+                     (cons 10 (cc:p3 (cc:p p "center")))
+                     (cons 40 (float (cc:p p "radius")))
+                     (cons 50 (cc:d2r (cc:p p "start_angle")))
+                     (cons 51 (cc:d2r (cc:p p "end_angle"))))))
+
+(defun cc:op-text (p / s style h data)
+  (setq s (cc:p p "text")
+        style (if (cc:p p "style") (cc:p p "style") (getvar "TEXTSTYLE"))
+        h (if (cc:p p "height") (float (cc:p p "height")) (getvar "TEXTSIZE")))
+  (cond
+    ((or (not s) (= s "")) (cc:fail "text is required"))
+    ((not (tblsearch "STYLE" style)) (cc:fail (strcat "Text style does not exist: " style)))
+    (T
+     (setq data (list '(0 . "MTEXT") '(100 . "AcDbEntity") '(100 . "AcDbMText")
+                      (cons 10 (cc:p3 (cc:p p "position")))
+                      (cons 40 h)
+                      (cons 41 (if (cc:p p "width") (float (cc:p p "width")) 0.0))
+                      (cons 71 (if (cc:p p "attachment") (fix (cc:p p "attachment")) 1))
+                      (cons 7 style)
+                      (cons 50 (cc:d2r (if (cc:p p "rotation") (cc:p p "rotation") 0.0)))))
+     ;; long strings: 250-char chunks in group 3, remainder in group 1
+     (while (> (strlen s) 250)
+       (setq data (append data (list (cons 3 (substr s 1 250)))) s (substr s 251)))
+     (cc:create p (append data (list (cons 1 s)))))))
+
+;;; command-based ops: run on current layer, then move result to review
+
+(defun cc:op-insert (p / name err last e a d attrs sc rot)
+  (setq name (cc:p p "block")
+        sc (if (cc:p p "scale") (float (cc:p p "scale")) 1.0)
+        rot (if (cc:p p "rotation") (float (cc:p p "rotation")) 0.0)
+        attrs (cc:p p "attributes"))
+  (cond
+    ((setq err (cc:layer-err (cc:p p "layer"))) (cc:fail err))
+    ((not (tblsearch "BLOCK" name)) (cc:fail (strcat "Block does not exist in this drawing: " name)))
+    (T
+     (setq last (entlast))
+     (setvar "ATTREQ" 0)
+     (command "_.-INSERT" name "_non" (cc:p3 (cc:p p "point")) sc sc rot)
+     (while (> (getvar "CMDACTIVE") 0) (command ""))
+     (setq e (entlast))
+     (if (equal e last)
+       (cc:fail "Insert failed")
+       (progn
+         (setq a (entnext e))
+         (while (and a (= (cdr (assoc 0 (setq d (entget a)))) "ATTRIB"))
+           (if (assoc (cdr (assoc 2 d)) attrs)
+             (entmod (subst (cons 1 (cdr (assoc (cdr (assoc 2 d)) attrs))) (assoc 1 d) d)))
+           (setq a (entnext a)))
+         (entupd e)
+         (cc:mark-new e (cc:p p "change_id") (cc:p p "layer") (cc:p p "description"))
+         (cc:result-ents (cc:p p "change_id") (list e)))))))
+
+;; params: p1 p2 dimline_point, aligned (bool), rotation, dimstyle, text, layer
+(defun cc:op-dim (p / err style old last e)
+  (setq style (cc:p p "dimstyle") old (getvar "DIMSTYLE"))
+  (cond
+    ((setq err (cc:layer-err (cc:p p "layer"))) (cc:fail err))
+    ((and style (not (tblsearch "DIMSTYLE" style))) (cc:fail (strcat "Dimension style does not exist: " style)))
+    (T
+     (if (and style (/= (strcase style) (strcase old))) (command "_.-DIMSTYLE" "_R" style))
+     (setq last (entlast))
+     (cond
+       ((cc:p p "aligned")
+        (command "_.DIMALIGNED" "_non" (cc:p3 (cc:p p "p1")) "_non" (cc:p3 (cc:p p "p2"))
+                 "_non" (cc:p3 (cc:p p "dimline_point"))))
+       ((cc:p p "rotation")
+        (command "_.DIMLINEAR" "_non" (cc:p3 (cc:p p "p1")) "_non" (cc:p3 (cc:p p "p2"))
+                 "_R" (cc:p p "rotation") "_non" (cc:p3 (cc:p p "dimline_point"))))
+       (T
+        (command "_.DIMLINEAR" "_non" (cc:p3 (cc:p p "p1")) "_non" (cc:p3 (cc:p p "p2"))
+                 "_non" (cc:p3 (cc:p p "dimline_point")))))
+     (while (> (getvar "CMDACTIVE") 0) (command ""))
+     (setq e (entlast))
+     (if (and style (/= (strcase style) (strcase old))) (command "_.-DIMSTYLE" "_R" old))
+     (if (equal e last)
+       (cc:fail "Dimension was not created")
+       (progn
+         (if (cc:p p "text") (cc:entset e 1 (cc:p p "text")))
+         (cc:mark-new e (cc:p p "change_id") (cc:p p "layer") (cc:p p "description"))
+         (cc:result-ents (cc:p p "change_id") (list e)))))))
+
+;;; ------------------------------------------------------------------
+;;; Modifying existing geometry
+;;; ------------------------------------------------------------------
+
+;; resolve handles and prepare each for modification. Returns list or ERR.
+(defun cc:prepare-handles (p / ents r out)
+  (setq ents (cc:handles->ents (cc:p p "handles")))
+  (if (cc:failed-p ents)
+    ents
+    (progn
+      (foreach e ents
+        (if (not (cc:failed-p r))
+          (progn
+            (setq r (cc:prepare-modify e (cc:p p "change_id") (cc:p p "description")))
+            (if (not (cc:failed-p r)) (setq out (cons e out))))))
+      (cc:set-lock cc:*orig* T)
+      (if (cc:failed-p r) r (reverse out)))))
+
+(defun cc:ss-of (ents / ss)
+  (setq ss (ssadd))
+  (foreach e ents (ssadd e ss))
+  ss)
+
+(defun cc:op-move (p / ents)
+  (setq ents (cc:prepare-handles p))
+  (if (cc:failed-p ents)
+    ents
+    (progn
+      (command "_.MOVE" (cc:ss-of ents) "" "_non" '(0.0 0.0 0.0) "_non" (cc:p3 (cc:p p "displacement")))
+      (cc:result-ents (cc:p p "change_id") ents))))
+
+(defun cc:op-rotate (p / ents)
+  (setq ents (cc:prepare-handles p))
+  (if (cc:failed-p ents)
+    ents
+    (progn
+      (command "_.ROTATE" (cc:ss-of ents) "" "_non" (cc:p3 (cc:p p "base")) (cc:p p "angle"))
+      (cc:result-ents (cc:p p "change_id") ents))))
+
+(defun cc:op-copy (p / ents last new lay err)
+  (setq ents (cc:handles->ents (cc:p p "handles")))
+  (cond
+    ((cc:failed-p ents) ents)
+    ((and (cc:p p "layer") (setq err (cc:layer-err (cc:p p "layer")))) (cc:fail err))
+    (T
+     (setq last (entlast))
+     (command "_.COPY" (cc:ss-of ents) "" "_non" '(0.0 0.0 0.0) "_non" (cc:p3 (cc:p p "displacement")))
+     (while (> (getvar "CMDACTIVE") 0) (command ""))
+     (setq new (cc:ents-after last))
+     (foreach e new
+       (setq lay (if (cc:p p "layer") (cc:p p "layer") (cdr (assoc 8 (entget e)))))
+       (cc:xd-clear e)
+       (cc:mark-new e (cc:p p "change_id") lay (cc:p p "description")))
+     (cc:result-ents (cc:p p "change_id") new))))
+
+(defun cc:op-erase (p / ents xd out lay)
+  (setq ents (cc:handles->ents (cc:p p "handles")))
+  (if (cc:failed-p ents)
+    ents
+    (progn
+      (cc:set-lock cc:*orig* nil)
+      (foreach e ents
+        (setq xd (cc:xd-get e))
+        (cond
+          ((and xd (= (car xd) "new")) (entdel e))
+          ((and xd (= (car xd) "ghost")) nil)
+          (T
+           (setq lay (cdr (assoc 8 (entget e))))
+           (cc:entset e 8 cc:*orig*)
+           (cc:xd-set e "ghost" (cc:p p "change_id") lay (cc:p p "description"))
+           (setq out (cons e out)))))
+      (cc:set-lock cc:*orig* T)
+      (cc:jobj (list (cons "change_id" (cc:jstr (cc:p p "change_id")))
+                     (cons "marked_for_deletion" (itoa (length out)))
+                     (cons "note" (cc:jstr "Originals kept on _CLAUDE_ORIGINAL until accepted")))))))
+
+(defun cc:op-set-layer (p / err ents)
+  (if (setq err (cc:layer-err (cc:p p "layer")))
+    (cc:fail err)
+    (progn
+      (setq ents (cc:prepare-handles p))
+      (if (cc:failed-p ents)
+        ents
+        (progn
+          (foreach e ents
+            (cc:xd-set e "new" (cc:p p "change_id") (cc:p p "layer") (cc:p p "description")))
+          (cc:result-ents (cc:p p "change_id") ents))))))
+
+;; params: handle, distance, side_point, layer (optional)
+(defun cc:op-offset (p / e last new lay err)
+  (setq e (handent (cc:p p "handle")))
+  (cond
+    ((not (and e (entget e))) (cc:fail "Unknown handle"))
+    ((and (cc:p p "layer") (setq err (cc:layer-err (cc:p p "layer")))) (cc:fail err))
+    (T
+     (setq lay (if (cc:p p "layer") (cc:p p "layer") (cdr (assoc 8 (entget e)))))
+     (setq last (entlast))
+     (setvar "OFFSETERASE" 0)
+     (command "_.OFFSET" (float (cc:p p "distance")) e "_non" (cc:p3 (cc:p p "side_point")) "")
+     (while (> (getvar "CMDACTIVE") 0) (command ""))
+     (setq new (cc:ents-after last))
+     (if (not new)
+       (cc:fail "Offset produced nothing")
+       (progn
+         (foreach n new
+           (cc:xd-clear n)
+           (cc:mark-new n (cc:p p "change_id") lay (cc:p p "description")))
+         (cc:result-ents (cc:p p "change_id") new))))))
+
+;; params: window (x1 y1 x2 y2), displacement. Stretches everything the
+;; crossing window touches (like the STRETCH command), keeping ghosts.
+(defun cc:op-stretch (p / win p1 p2 m ss i ents r)
+  (setq win (cc:p p "window")
+        p1 (list (min (nth 0 win) (nth 2 win)) (min (nth 1 win) (nth 3 win)) 0.0)
+        p2 (list (max (nth 0 win) (nth 2 win)) (max (nth 1 win) (nth 3 win)) 0.0)
+        m (max (- (car p2) (car p1)) (- (cadr p2) (cadr p1)) 50.0))
+  (if (/= (getvar "CTAB") "Model") (setvar "CTAB" "Model"))
+  (command "_.ZOOM" "_W" (list (- (car p1) m) (- (cadr p1) m)) (list (+ (car p2) m) (+ (cadr p2) m)))
+  (cc:set-lock cc:*orig* T)
+  (setq ss (ssget "_C" p1 p2) i 0)
+  (if (not ss)
+    (progn (command "_.ZOOM" "_P") (cc:fail "Nothing inside the stretch window"))
+    (progn
+      (while (< i (sslength ss)) (setq ents (cons (ssname ss i) ents) i (1+ i)))
+      (foreach e ents
+        (if (not (cc:failed-p r))
+          (setq r (cc:prepare-modify e (cc:p p "change_id") (cc:p p "description")))))
+      (cc:set-lock cc:*orig* T)
+      (if (cc:failed-p r)
+        (progn (command "_.ZOOM" "_P") r)
+        (progn
+          (command "_.STRETCH" "_C" p1 p2 "" "_non" '(0.0 0.0 0.0) "_non" (cc:p3 (cc:p p "displacement")))
+          (command "_.ZOOM" "_P")
+          (cc:result-ents (cc:p p "change_id") ents))))))
+
+;;; ------------------------------------------------------------------
+;;; Review: list / accept / reject
+;;; ------------------------------------------------------------------
+
+;; list of (ename role chg target desc); chg nil = all
+(defun cc:change-ents (chg / ss i e xd out)
+  (setq ss (ssget "_X" (list (list -3 (list cc:*app*)))) i 0)
+  (if ss
+    (while (< i (sslength ss))
+      (setq e (ssname ss i) xd (cc:xd-get e))
+      (if (and xd (or (not chg) (= chg (cadr xd))))
+        (setq out (cons (cons e xd) out)))
+      (setq i (1+ i))))
+  out)
+
+(defun cc:decide (chg accept / n role target missing)
+  (setq n 0)
+  (cc:set-lock cc:*orig* nil)
+  (foreach it (cc:change-ents chg)
+    (setq role (cadr it) target (cadddr it))
+    (cond
+      ((and accept (= role "new"))
+       (if (tblsearch "LAYER" target)
+         (progn (cc:entset (car it) 8 target) (cc:xd-clear (car it)))
+         (setq missing T)))
+      ((and accept (= role "ghost")) (entdel (car it)))
+      ((= role "new") (entdel (car it)))
+      ((= role "ghost")
+       (cc:entset (car it) 8 (if (tblsearch "LAYER" target) target "0"))
+       (cc:xd-clear (car it))))
+    (setq n (1+ n)))
+  (cc:set-lock cc:*orig* T)
+  (if missing (princ "\nClaudeCAD: some objects stayed on _CLAUDE_REVIEW because their target layer no longer exists."))
+  n)
+
+(defun cc:changes-summary (/ items pr out)
+  ;; items: (chg desc new ghost)
+  (foreach it (cc:change-ents nil)
+    (setq pr (assoc (caddr it) items))
+    (if (not pr) (setq pr (list (caddr it) (nth 4 it) 0 0) items (cons pr items)))
+    (setq items (subst (list (car pr) (cadr pr)
+                             (+ (caddr pr) (if (= (cadr it) "new") 1 0))
+                             (+ (cadddr pr) (if (= (cadr it) "ghost") 1 0)))
+                       pr items)))
+  (reverse items))
+
+(defun cc:op-list-changes (p)
+  (cc:jobj (list (cons "changes"
+    (cc:jarr (mapcar '(lambda (x)
+                        (cc:jobj (list (cons "change_id" (cc:jstr (car x)))
+                                       (cons "description" (cc:jstr (cadr x)))
+                                       (cons "new_objects" (itoa (caddr x)))
+                                       (cons "kept_originals" (itoa (cadddr x))))))
+                     (cc:changes-summary)))))))
+
+;; params: change_id (or "all"), accept (bool)
+(defun cc:op-decide (p / chg n)
+  (setq chg (cc:p p "change_id"))
+  (if (= chg "all") (setq chg nil))
+  (setq n (cc:decide chg (cc:p p "accept")))
+  (cc:jobj (list (cons "objects_processed" (itoa n))
+                 (cons "action" (cc:jstr (if (cc:p p "accept") "accepted" "rejected"))))))
+
+(defun cc:pick-change (msg / s xd)
+  (setq s (entsel msg))
+  (cond
+    ((not s) nil)
+    ((setq xd (cc:xd-get (car s))) (cadr xd))
+    (T (princ "\nThat object is not part of a Claude change.") nil)))
+
+(defun cc:cmd-wrap (fn / old *error*)
+  (defun *error* (m) (command "_.UNDO" "_End") (setvar "CMDECHO" old) (princ (strcat "\nClaudeCAD error: " m)) (princ))
+  (setq old (getvar "CMDECHO"))
+  (setvar "CMDECHO" 0)
+  (command "_.UNDO" "_Begin")
+  (cc:setup)
+  (apply fn nil)
+  (command "_.UNDO" "_End")
+  (setvar "CMDECHO" old)
+  (princ))
+
+(defun c:CCLIST ()
+  (foreach x (cc:changes-summary)
+    (princ (strcat "\n" (car x) "  " (cadr x) "  (" (itoa (caddr x)) " new, "
+                   (itoa (cadddr x)) " originals kept)")))
+  (if (not (cc:changes-summary)) (princ "\nNo pending Claude changes."))
+  (princ))
+
+(defun c:CCACCEPT ()
+  (cc:cmd-wrap '(lambda (/ chg)
+    (while (setq chg (cc:pick-change "\nPick a Claude change to ACCEPT (Enter to finish): "))
+      (cc:decide chg T)
+      (princ (strcat "\nAccepted " chg))))))
+
+(defun c:CCREJECT ()
+  (cc:cmd-wrap '(lambda (/ chg)
+    (while (setq chg (cc:pick-change "\nPick a Claude change to REJECT (Enter to finish): "))
+      (cc:decide chg nil)
+      (princ (strcat "\nRejected " chg))))))
+
+(defun c:CCACCEPTALL ()
+  (cc:cmd-wrap '(lambda () (princ (strcat "\nAccepted " (itoa (cc:decide nil T)) " objects.")))))
+
+(defun c:CCREJECTALL ()
+  (cc:cmd-wrap '(lambda () (princ (strcat "\nRejected " (itoa (cc:decide nil nil)) " objects.")))))
+
+;;; ------------------------------------------------------------------
+;;; Dispatcher
+;;; ------------------------------------------------------------------
+
+(setq cc:*ops*
+  (list (list "ping" 'cc:op-ping nil)
+        (list "drawing_info" 'cc:op-drawing-info nil)
+        (list "query" 'cc:op-query nil)
+        (list "selection" 'cc:op-selection nil)
+        (list "list_changes" 'cc:op-list-changes nil)
+        (list "decide" 'cc:op-decide T)
+        (list "line" 'cc:op-line T)
+        (list "polyline" 'cc:op-polyline T)
+        (list "circle" 'cc:op-circle T)
+        (list "arc" 'cc:op-arc T)
+        (list "text" 'cc:op-text T)
+        (list "insert" 'cc:op-insert T)
+        (list "dimension" 'cc:op-dim T)
+        (list "move" 'cc:op-move T)
+        (list "rotate" 'cc:op-rotate T)
+        (list "copy" 'cc:op-copy T)
+        (list "erase" 'cc:op-erase T)
+        (list "set_layer" 'cc:op-set-layer T)
+        (list "offset" 'cc:op-offset T)
+        (list "stretch" 'cc:op-stretch T)))
+
+(defun cc:read-request (path / f line txt)
+  (setq f (cc:open path "r") txt "")
+  (while (setq line (read-line f)) (setq txt (strcat txt line " ")))
+  (close f)
+  (read txt))
+
+(defun cc:write-file (path s / f)
+  (setq f (cc:open path "w"))
+  (princ s f)
+  (close f))
+
+(defun c:CCRUN (/ path req id op entry r json saved edit *error* clayer)
+  (setq path (strcat (cc:dir) "request.lsp"))
+  (cond
+    ((not (findfile path)) (princ "\nClaudeCAD: nothing queued."))
+    (T
+     (setq req (cc:read-request path)
+           id (car req) op (cadr req) entry (assoc op cc:*ops*))
+     (cond
+       ((= id cc:*last-id*) (princ "\nClaudeCAD: request already processed."))
+       (T
+        (setq cc:*last-id* id)
+        (setq saved (mapcar '(lambda (v) (cons v (getvar v)))
+                            '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE")))
+        (setq clayer (getvar "CLAYER"))
+        (defun *error* (m)
+          (foreach s saved (setvar (car s) (cdr s)))
+          (princ (strcat "\nClaudeCAD error: " m))
+          (princ))
+        (setvar "OSMODE" 0)
+        (setvar "CMDECHO" 0)
+        (setvar "COPYMODE" 1)
+        (setq edit (caddr entry))
+        (if edit (progn (command "_.UNDO" "_Begin") (cc:setup)))
+        (setq r (if entry
+                  (cc:try (cadr entry) (list (caddr req)))
+                  (list T (cc:fail (strcat "Unknown operation: " (cc:str-safe op))))))
+        (if edit
+          (progn
+            (if (tblsearch "LAYER" cc:*orig*) (cc:set-lock cc:*orig* T))
+            (command "_.UNDO" "_End")))
+        (foreach s saved (setvar (car s) (cdr s)))
+        (setq json
+          (cond
+            ((not (car r))
+             (strcat "{\"ok\":false,\"id\":" (cc:jstr id) ",\"error\":" (cc:jstr (cadr r)) "}"))
+            ((cc:failed-p (cadr r))
+             (strcat "{\"ok\":false,\"id\":" (cc:jstr id) ",\"error\":" (cc:jstr (cadr (cadr r))) "}"))
+            (T
+             (strcat "{\"ok\":true,\"id\":" (cc:jstr id) ",\"result\":" (cadr r) "}"))))
+        (cc:write-file (strcat (cc:dir) "result-" id ".json") json)
+        (cc:write-file (strcat (cc:dir) "done-" id) "done")
+        (princ (strcat "\nClaudeCAD: " op (if (car r) " done." " failed.")))))))
+  (princ))
+
+(defun cc:str-safe (x) (if (= (type x) 'STR) x "?"))
+
+(defun c:CC () (c:CCRUN))
+
+(princ (strcat "\nClaudeCAD " cc:*version* " loaded. Commands: CC, CCLIST, CCACCEPT, CCACCEPTALL, CCREJECT, CCREJECTALL"))
+(princ)
