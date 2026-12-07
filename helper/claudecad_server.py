@@ -2,7 +2,7 @@
 AutoCAD for Mac through the claudecad.lsp dispatcher.
 
 Transport to AutoCAD: one request file (~/ClaudeCAD/queue/request.lsp) is
-written, AutoCAD is told to run the CC command, and the dispatcher writes
+written, AutoCAD is told to run the CLAUDERUN command, and the dispatcher writes
 result-<id>.json followed by done-<id>.
 
 Environment variables:
@@ -32,6 +32,7 @@ QUEUE = Path(os.environ.get("CLAUDECAD_QUEUE", "~/ClaudeCAD/queue")).expanduser(
 APP = os.environ.get("CLAUDECAD_APP", "AutoCAD 2027")
 TRIGGER = os.environ.get("CLAUDECAD_TRIGGER", "keystroke")
 SEND_ESC = os.environ.get("CLAUDECAD_ESC", "0") == "1"
+TRIGGER_COMMAND = "CLAUDERUN"
 
 _lock = threading.Lock()
 
@@ -64,6 +65,18 @@ def to_lisp(v: Any) -> str:
 # Talking to AutoCAD
 # ----------------------------------------------------------------------
 
+LOG = QUEUE.parent / "helper.log"
+
+
+def _log(msg: str) -> None:
+    try:
+        LOG.parent.mkdir(parents=True, exist_ok=True)
+        with LOG.open("a", encoding="utf-8") as f:
+            f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+    except OSError:
+        pass
+
+
 def _osascript(script: str) -> subprocess.CompletedProcess:
     return subprocess.run(["osascript", "-e", script], capture_output=True, text=True, timeout=15)
 
@@ -77,15 +90,33 @@ def autocad_running() -> bool | None:
 
 
 def _trigger() -> tuple[str | None, str | None]:
-    """Bring AutoCAD forward and type CC + Return. Returns (previous_app, error)."""
+    """Bring AutoCAD forward and type CLAUDERUN + Return. Returns (previous_app, error)."""
     prev = None
     try:
         r = _osascript('tell application "System Events" to get name of first application process whose frontmost is true')
         prev = r.stdout.strip() or None
-        _osascript(f'tell application "{APP}" to activate')
-        time.sleep(0.5)
+        a = _osascript(f'tell application "{APP}" to activate')
+        _log(f"activate rc={a.returncode} err={a.stderr.strip()!r}")
+        # wait until AutoCAD really is frontmost (activation is asynchronous)
+        front = None
+        for _ in range(20):
+            time.sleep(0.15)
+            f = _osascript('tell application "System Events" to get name of first application process whose frontmost is true')
+            front = f.stdout.strip()
+            if "autocad" in front.lower():
+                break
+        _log(f"frontmost after activate: {front!r}")
+        if "autocad" not in (front or "").lower():
+            return prev, (f"Could not bring AutoCAD to the front (frontmost app is {front!r}). "
+                          "Click into AutoCAD once and retry, or type CC in AutoCAD.")
+        time.sleep(0.2)
         esc = 'key code 53\ndelay 0.1\nkey code 53\ndelay 0.1\n' if SEND_ESC else ""
-        r = _osascript(f'tell application "System Events"\n{esc}keystroke "CC"\nkey code 36\nend tell')
+        # Type a command name with no doubled letters, one key at a time: fast repeated
+        # keystrokes can be dropped (a lone "C" + Enter starts COPY). A dropped letter
+        # in CLAUDERUN just gives "Unknown command".
+        keys = "".join(f'keystroke "{ch}"\ndelay 0.04\n' for ch in TRIGGER_COMMAND)
+        r = _osascript(f'tell application "System Events"\n{esc}{keys}delay 0.1\nkey code 36\nend tell')
+        _log(f"keystroke rc={r.returncode} out={r.stdout.strip()!r} err={r.stderr.strip()!r}")
         if r.returncode != 0:
             return prev, ("macOS refused the keystroke: " + r.stderr.strip() +
                           ". Give the app that runs Claude Accessibility permission "

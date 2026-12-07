@@ -15,7 +15,7 @@
 ;;; _CLAUDE_ORIGINAL. Accept: new -> target layer, ghosts deleted.
 ;;; Reject: new deleted, ghosts restored to their original layer.
 
-(setq cc:*version* "0.1.0")
+(setq cc:*version* "0.1.1")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -66,6 +66,9 @@
   (cond ((not s) "")
         ((> (strlen s) n) (substr s 1 n))
         (T s)))
+
+;; setvar that skips variables this AutoCAD does not have (getvar -> nil)
+(defun cc:setv (v val) (if (and val (getvar v)) (setvar v val)))
 
 ;;; ------------------------------------------------------------------
 ;;; JSON writing
@@ -629,7 +632,7 @@
     ((not (tblsearch "BLOCK" name)) (cc:fail (strcat "Block does not exist in this drawing: " name)))
     (T
      (setq last (entlast))
-     (setvar "ATTREQ" 0)
+     (cc:setv "ATTREQ" 0)
      (command "_.-INSERT" name "_non" (cc:p3 (cc:p p "point")) sc sc rot)
      (while (> (getvar "CMDACTIVE") 0) (command ""))
      (setq e (entlast))
@@ -771,7 +774,7 @@
     (T
      (setq lay (if (cc:p p "layer") (cc:p p "layer") (cdr (assoc 8 (entget e)))))
      (setq last (entlast))
-     (setvar "OFFSETERASE" 0)
+     (cc:setv "OFFSETERASE" 0)
      (command "_.OFFSET" (float (cc:p p "distance")) e "_non" (cc:p3 (cc:p p "side_point")) "")
      (while (> (getvar "CMDACTIVE") 0) (command ""))
      (setq new (cc:ents-after last))
@@ -880,14 +883,14 @@
     (T (princ "\nThat object is not part of a Claude change.") nil)))
 
 (defun cc:cmd-wrap (fn / old *error*)
-  (defun *error* (m) (command "_.UNDO" "_End") (setvar "CMDECHO" old) (princ (strcat "\nClaudeCAD error: " m)) (princ))
+  (defun *error* (m) (command "_.UNDO" "_End") (cc:setv "CMDECHO" old) (princ (strcat "\nClaudeCAD error: " m)) (princ))
   (setq old (getvar "CMDECHO"))
-  (setvar "CMDECHO" 0)
+  (cc:setv "CMDECHO" 0)
   (command "_.UNDO" "_Begin")
   (cc:setup)
   (apply fn nil)
   (command "_.UNDO" "_End")
-  (setvar "CMDECHO" old)
+  (cc:setv "CMDECHO" old)
   (princ))
 
 (defun c:CCLIST ()
@@ -967,12 +970,16 @@
                             '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE")))
         (setq clayer (getvar "CLAYER"))
         (defun *error* (m)
-          (foreach s saved (setvar (car s) (cdr s)))
+          (foreach s saved (cc:setv (car s) (cdr s)))
+          ;; still answer Claude, so it sees the error instead of a timeout
+          (cc:write-file (strcat (cc:dir) "result-" id ".json")
+                         (strcat "{\"ok\":false,\"id\":" (cc:jstr id) ",\"error\":" (cc:jstr (strcat "AutoCAD error: " m)) "}"))
+          (cc:write-file (strcat (cc:dir) "done-" id) "done")
           (princ (strcat "\nClaudeCAD error: " m))
           (princ))
-        (setvar "OSMODE" 0)
-        (setvar "CMDECHO" 0)
-        (setvar "COPYMODE" 1)
+        (cc:setv "OSMODE" 0)
+        (cc:setv "CMDECHO" 0)
+        (cc:setv "COPYMODE" 1)
         (setq edit (caddr entry))
         (if edit (progn (command "_.UNDO" "_Begin") (cc:setup)))
         (setq r (if entry
@@ -982,7 +989,7 @@
           (progn
             (if (tblsearch "LAYER" cc:*orig*) (cc:set-lock cc:*orig* T))
             (command "_.UNDO" "_End")))
-        (foreach s saved (setvar (car s) (cdr s)))
+        (foreach s saved (cc:setv (car s) (cdr s)))
         (setq json
           (cond
             ((not (car r))
@@ -999,6 +1006,7 @@
 (defun cc:str-safe (x) (if (= (type x) 'STR) x "?"))
 
 (defun c:CC () (c:CCRUN))
+(defun c:CLAUDERUN () (c:CCRUN))  ; typed by the helper (no doubled letters)
 
 (princ (strcat "\nClaudeCAD " cc:*version* " loaded. Commands: CC, CCLIST, CCACCEPT, CCACCEPTALL, CCREJECT, CCREJECTALL"))
 (princ)
