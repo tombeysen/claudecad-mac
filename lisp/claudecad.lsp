@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.3")
+(setq cc:*version* "0.1.4")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -159,8 +159,8 @@
   (if (setq old (assoc code d))
     (setq d (subst (cons code val) old d))
     (setq d (append d (list (cons code val)))))
-  (entmod d)
-  (entupd e))
+  ;; returns nil when AutoCAD refuses the change
+  (if (entmod d) (progn (entupd e) e)))
 
 ;; xdata: (role change-id target-layer description)
 (defun cc:xd-set (e role chg target desc)
@@ -901,8 +901,9 @@
     (setq role (cadr it) target (cadddr it))
     (cond
       ((and accept (= role "new"))
-       (if (tblsearch "LAYER" target)
-         (progn (cc:entset (car it) 8 target) (cc:xd-clear (car it)))
+       ;; only forget the review tag once the layer change really happened
+       (if (and (tblsearch "LAYER" target) (cc:entset (car it) 8 target))
+         (cc:xd-clear (car it))
          (setq missing T)))
       ((and accept (= role "ghost")) (entdel (car it)))
       ((= role "new") (entdel (car it)))
@@ -911,7 +912,7 @@
        (cc:xd-clear (car it))))
     (setq n (1+ n)))
   (cc:set-lock cc:*orig* T)
-  (if missing (princ "\nClaudeCAD: some objects stayed on _CLAUDE_REVIEW because their target layer no longer exists."))
+  (if missing (princ "\nClaudeCAD: some objects could not be moved to their layer and stay on _CLAUDE_REVIEW (still tagged; run CCACCEPT again or check the layer)."))
   n)
 
 (defun cc:changes-summary (/ items pr out)
@@ -925,8 +926,18 @@
                        pr items)))
   (reverse items))
 
+(defun cc:untracked (/ ss i n)
+  ;; objects on the review layers that lost their Claude tag
+  (setq ss (ssget "_X" (list (cons 8 (strcat cc:*review* "," cc:*orig*)))) i 0 n 0)
+  (if ss
+    (while (< i (sslength ss))
+      (if (not (cc:xd-get (ssname ss i))) (setq n (1+ n)))
+      (setq i (1+ i))))
+  n)
+
 (defun cc:op-list-changes (p)
-  (cc:jobj (list (cons "changes"
+  (cc:jobj (list (cons "untracked_on_review_layers" (itoa (cc:untracked)))
+                 (cons "changes"
     (cc:jarr (mapcar '(lambda (x)
                         (cc:jobj (list (cons "change_id" (cc:jstr (car x)))
                                        (cons "description" (cc:jstr (cadr x)))
@@ -965,6 +976,8 @@
     (princ (strcat "\n" (car x) "  " (cadr x) "  (" (itoa (caddr x)) " new, "
                    (itoa (cadddr x)) " originals kept)")))
   (if (not (cc:changes-summary)) (princ "\nNo pending Claude changes."))
+  (if (> (cc:untracked) 0)
+    (princ (strcat "\nWarning: " (itoa (cc:untracked)) " object(s) on the Claude review layers are not part of any change; move them to their layer by hand.")))
   (princ))
 
 (defun c:CCACCEPT ()
