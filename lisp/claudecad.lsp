@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.5")
+(setq cc:*version* "0.1.6")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -719,7 +719,7 @@
       (command "_.ROTATE" (cc:ss-of ents) "" "_non" (cc:p3 (cc:p p "base")) (cc:p p "angle"))
       (cc:result-ents (cc:p p "change_id") ents))))
 
-(defun cc:op-copy (p / ents last new lay err)
+(defun cc:op-copy (p / ents last new lay err xd)
   (setq ents (cc:handles->ents (cc:p p "handles")))
   (cond
     ((cc:failed-p ents) ents)
@@ -730,7 +730,11 @@
      (while (> (getvar "CMDACTIVE") 0) (command ""))
      (setq new (cc:ents-after last))
      (foreach e new
-       (setq lay (if (cc:p p "layer") (cc:p p "layer") (cdr (assoc 8 (entget e)))))
+       (setq xd (cc:xd-get e))
+       ;; a copy of a pending Claude object targets that object's real layer, never the review layer
+       (setq lay (cond ((cc:p p "layer"))
+                       ((and xd (= (car xd) "new")) (caddr xd))
+                       (T (cdr (assoc 8 (entget e))))))
        (cc:xd-clear e)
        (cc:mark-new e (cc:p p "change_id") lay (cc:p p "description")))
      (cc:result-ents (cc:p p "change_id") new))))
@@ -839,15 +843,25 @@
              ((not (member (car g) '(-1 5 330))) (setq tail (cons g tail)))))
      (setq head (vl-remove-if-cc '(lambda (g) (member (car g) '(-1 5 330 40 41 42 91))) (reverse head)))
      (setq closed (if (assoc "closed" p) (if (cc:p p "closed") 1 0) (logand 1 (cdr (assoc 70 d)))))
-     (setq head (subst (cons 70 (logior (logand (cdr (assoc 70 d)) (~ 1)) closed)) (assoc 70 head) head))
-     (setq data (append head (list (cons 90 (length pts)))))
+     (setq closed (logior (logand (cdr (assoc 70 d)) (~ 1)) closed))
+     ;; DXF order is ... 100 AcDbPolyline, 90 count, 70 flags ...: drop 70 from the header and
+     ;; put 90 + 70 together (70 before 90 made AutoCAD drop the closed flag)
+     (setq head (vl-remove-if-cc '(lambda (g) (= (car g) 70)) head))
+     (setq data (append head (list (cons 90 (length pts)) (cons 70 closed))))
      (foreach pt pts
        (setq data (append data (list (cons 10 (cc:p2 pt))
                                      (cons 42 (if (and bul (nth i bul)) (float (nth i bul)) 0.0)))))
        (setq i (1+ i)))
      (setq data (append (list (assoc -1 d)) data (reverse tail)))
      (if (entmod data)
-       (progn (entupd e) (cc:result-ents (cc:p p "change_id") (list e)))
+       (progn
+         (entupd e)
+         ;; belt and braces: make sure the closed flag really took
+         (if (/= (logand 1 (cdr (assoc 70 (entget e)))) (logand 1 closed))
+           (cc:entset e 70 closed))
+         (if (/= (logand 1 (cdr (assoc 70 (entget e)))) (logand 1 closed))
+           (cc:fail "Vertices changed, but AutoCAD would not set the closed flag")
+           (cc:result-ents (cc:p p "change_id") (list e))))
        (cc:fail "AutoCAD refused the new vertex list (entmod failed)")))))
 
 (defun vl-remove-if-cc (fn lst / out)
