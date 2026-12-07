@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.8")
+(setq cc:*version* "0.1.9")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -1080,8 +1080,8 @@
   hit)
 
 ;; re-create hatch E on the boundary groups; returns list of new hatch enames or ERR
-(defun cc:rehatch (e groups chg desc / d lay last new made bad pat)
-  (setq d (entget e) lay (cdr (assoc 8 d)) pat (cdr (assoc 2 d)))
+(defun cc:rehatch (e groups chg desc / d lay start new made bad pat)
+  (setq d (entget e) lay (cdr (assoc 8 d)) pat (cdr (assoc 2 d)) start (entlast))
   (cc:setv "HPNAME" pat)
   (cond
     ((/= (strcase (getvar "HPNAME")) (strcase pat))
@@ -1095,32 +1095,48 @@
      (foreach g groups
        (if (not bad)
          (progn
-           (setq last (entlast))
+           (setq new (entlast))
            (command "_.-HATCH" "_S" (cc:ss-of g) "" "")
            (while (> (getvar "CMDACTIVE") 0) (command ""))
-           (setq new (entlast))
-           (if (or (equal new last) (/= (cdr (assoc 0 (entget new))) "HATCH"))
-             (setq bad T)
+           (if (or (equal new (entlast)) (/= (cdr (assoc 0 (entget (entlast)))) "HATCH"))
+             (setq bad "AutoCAD could not hatch the contour")
              (progn
+               (setq new (entlast))
                ;; keep the old hatch's look
                (foreach code '(62 420 6 370 440)
                  (if (assoc code d) (cc:entset new code (cdr (assoc code d)))))
                (cc:mark-new new chg lay desc)
-               (setq made (cons new made)))))))
+               (if (cc:has-role new "new")
+                 (setq made (cons new made))
+                 (setq bad "AutoCAD would not tag the new hatch")))))))
      (if bad
-       (progn (foreach m made (entdel m)) (cc:fail "AutoCAD could not hatch the contour"))
+       (progn
+         ;; remove everything this attempt created, tagged or not
+         (foreach x (cc:ents-after start) (entdel x))
+         (cc:fail bad))
        (reverse made)))))
 
+;; park E as kept original; returns E, or nil (and leaves E untouched) when it cannot be tagged
 (defun cc:ghost (e chg desc / lay)
   (setq lay (cdr (assoc 8 (entget e))))
   (cc:set-lock cc:*orig* nil)
-  (cc:entset e 8 cc:*orig*)
-  (cc:xd-set e "ghost" chg lay desc))
+  (cc:xd-set e "ghost" chg lay desc)
+  (cond
+    ((not (cc:has-role e "ghost")) nil)
+    ((or (cc:entset e 8 cc:*orig*)
+         (progn (command "_.CHPROP" e "" "_LA" cc:*orig* "") (= (cdr (assoc 8 (entget e))) cc:*orig*)))
+     e)
+    (T (cc:xd-clear e) nil)))
 
 (defun cc:hjson (e / d) (if (and e (setq d (entget e))) (cc:jstr (cdr (assoc 5 d))) (cc:jstr "?")))
 
+;; true if any boundary in GROUPS is already in USED
+(defun cc:any-used (groups used / hit)
+  (foreach g groups (foreach b g (if (member b used) (setq hit T))))
+  hit)
+
 ;; params: fix (T = act, nil = report only), color (ACI for uncertain hatches), change_id
-(defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip fixed unsure r chg c lockd lay)
+(defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip fixed unsure r chg c lockd lay used)
   (setq contours (cc:closed-contours)
         ss (ssget "_X" '((0 . "HATCH") (410 . "Model")))
         i 0 n-ok 0 n-skip 0
@@ -1137,14 +1153,21 @@
         ((= (car plan) "skip") (setq n-skip (1+ n-skip)))
         ((and lockd (cc:p p "fix"))
          (setq unsure (cons (list e "layer is locked" lay (cdr (assoc 2 (entget e)))) unsure)))
+        ((and (= (car plan) "fix") (cc:any-used (caddr plan) used))
+         (setq unsure (cons (list e "duplicate: another hatch on the same contour" lay (cdr (assoc 2 (entget e)))) unsure)))
         ((= (car plan) "fix")
+         (setq used (append (apply 'append (caddr plan)) used))
          (if (cc:p p "fix")
            (progn
-             (setq r (cc:rehatch e (caddr plan) chg "Hatch re-made associative"))
-             (if (cc:failed-p r)
-               (setq unsure (cons (list e (cadr r) lay (cdr (assoc 2 (entget e)))) unsure))
-               (progn (cc:ghost e chg "Hatch re-made associative")
-                      (setq fixed (cons (list e r (caddr plan)) fixed)))))
+             (setq r (cc:try 'cc:rehatch (list e (caddr plan) chg "Hatch re-made associative")))
+             (setq r (if (car r) (cadr r) (cc:fail (strcat "error: " (cc:str-safe (cadr r))))))
+             (cond
+               ((cc:failed-p r)
+                (setq unsure (cons (list e (cadr r) lay (cdr (assoc 2 (entget e)))) unsure)))
+               ((not (cc:ghost e chg "Hatch re-made associative"))
+                (foreach x r (entdel x))
+                (setq unsure (cons (list e "could not tag the old hatch" lay (cdr (assoc 2 (entget e)))) unsure)))
+               (T (setq fixed (cons (list e r (caddr plan)) fixed)))))
            (setq fixed (cons (list e nil (caddr plan)) fixed))))
         (T (setq unsure (cons (list e (cadr plan) lay (cdr (assoc 2 (entget e)))) unsure))))))
   ;; colour the uncertain ones (on a copy, so reject restores the original)
