@@ -16,7 +16,7 @@
 ;;; dimension associations survive). Accept: new -> target layer, originals deleted.
 ;;; Reject: new deleted, originals restored to their own layer untouched.
 
-(setq cc:*version* "0.1.7")
+(setq cc:*version* "0.1.8")
 (setq cc:*app* "CLAUDECAD")
 (setq cc:*review* "_CLAUDE_REVIEW")
 (setq cc:*orig* "_CLAUDE_ORIGINAL")
@@ -202,9 +202,13 @@
   (if (not (equal last (entlast))) (entlast)))
 
 (defun cc:mark-new (e chg target desc)
-  (cc:entset e 8 cc:*review*)
+  (if (not (cc:entset e 8 cc:*review*))
+    (command "_.CHPROP" e "" "_LA" cc:*review* ""))
   (cc:xd-set e "new" chg target desc)
   e)
+
+;; true when E carries Claude's xdata with ROLE
+(defun cc:has-role (e role / xd) (and (setq xd (cc:xd-get e)) (= (car xd) role)))
 
 ;; Before Claude modifies an existing object: the ORIGINAL object (same handle,
 ;; untouched geometry, hatch/dimension associations intact) is parked on the locked
@@ -225,9 +229,14 @@
        (cc:fail (strcat "Could not copy object on layer " lay " (is the layer locked?)"))
        (progn
          (cc:mark-new c chg lay desc)
-         (cc:entset e 8 cc:*orig*)
-         (cc:xd-set e "ghost" chg lay desc)
-         c)))))
+         (cond
+           ((not (cc:has-role c "new"))
+            (entdel c)
+            (cc:fail (strcat "AutoCAD would not tag the working copy (layer " lay ")")))
+           (T
+            (if (not (cc:entset e 8 cc:*orig*)) (command "_.CHPROP" e "" "_LA" cc:*orig* ""))
+            (cc:xd-set e "ghost" chg lay desc)
+            c)))))))
 
 (defun cc:handles->ents (hs / e out bad)
   (foreach h hs
@@ -1108,7 +1117,7 @@
   (cc:entset e 8 cc:*orig*)
   (cc:xd-set e "ghost" chg lay desc))
 
-(defun cc:hjson (e) (cc:jstr (cdr (assoc 5 (entget e)))))
+(defun cc:hjson (e / d) (if (and e (setq d (entget e))) (cc:jstr (cdr (assoc 5 d))) (cc:jstr "?")))
 
 ;; params: fix (T = act, nil = report only), color (ACI for uncertain hatches), change_id
 (defun cc:op-hatch-audit (p / ss i e plan contours n-ok n-skip fixed unsure r chg c lockd lay)
@@ -1344,8 +1353,10 @@
         (setq cc:*last-id* id)
         (setq saved (mapcar '(lambda (v) (cons v (getvar v)))
                             '("OSMODE" "CMDECHO" "COPYMODE" "ATTREQ" "OFFSETERASE" "HPNAME" "HPSCALE" "HPANG" "HPASSOC" "HPSEPARATE")))
-        (setq clayer (getvar "CLAYER"))
+        (setq clayer (getvar "CLAYER") edit (caddr entry))
         (defun *error* (m)
+          (while (> (getvar "CMDACTIVE") 0) (command))
+          (if edit (command "_.UNDO" "_End"))
           (foreach s saved (cc:setv (car s) (cdr s)))
           ;; still answer Claude, so it sees the error instead of a timeout
           (cc:write-file (strcat (cc:dir) "result-" id ".json")
